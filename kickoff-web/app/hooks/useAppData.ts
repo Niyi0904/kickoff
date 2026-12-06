@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useMemo } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { db } from "@/lib/firebase";
 import {
   collection,
@@ -61,7 +61,7 @@ export interface Player {
   photo?: string | null;
   linkedUserId?: string | null;
   leagueId?: string | null;
-  deletedAt?: any;
+  deletedAt?: Timestamp | null;
   /** Ordered stints at teams. Open stint has left_at === null. */
   teamHistory?: TeamHistoryEntry[];
 }
@@ -114,7 +114,7 @@ export interface Match {
   leagueId?: string;
   /** Manual position of this match within its match day (drag-to-reorder). */
   order?: number;
-  createdAt: any;
+  createdAt: Timestamp | null;
   time?: string;
   status: 'upcoming' | 'live' | 'played';
   scheduledDate?: string;
@@ -150,7 +150,7 @@ export interface PlayerEvent {
   team_id_at_match?: string;
   /** Optional minute the event occurred. Null/absent for legacy events. */
   minute?: number | null;
-  timestamp: any;
+  timestamp: Timestamp | null;
 }
 
 export interface MatchAttendance {
@@ -160,7 +160,7 @@ export interface MatchAttendance {
   matchDay: number;
   teamId: string;
   present: boolean;
-  timestamp: any;
+  timestamp: Timestamp | null;
 }
 
 // ─────────────────────────────────────────────
@@ -346,6 +346,7 @@ export function useAppData() {
       const userInfo = await getCurrentUserRole();
       const isLeagueManager = userInfo?.role === 'league_manager' || userInfo?.role === 'admin';
       const approved = isLeagueManager || false;
+      const leagueId = userInfo?.leagueId ?? null;
 
       const docRef = await addDoc(collection(db, "teams"), {
         name: team.name,
@@ -354,6 +355,7 @@ export function useAppData() {
         founded: team.founded,
         primary_color: team.primaryColor,
         logo: team.logo ?? null,
+        ...(leagueId ? { leagueId } : {}),
         approved: approved,
         createdAt: serverTimestamp(),
       });
@@ -430,7 +432,7 @@ export function useAppData() {
       invalidate("teams");
       toast({ title: "Success", description: "Team deleted successfully" });
       return { error: null };
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to delete team", variant: "destructive" });
       return { error: "Failed to delete from database" };
     }
@@ -500,7 +502,7 @@ export function useAppData() {
       await batch.commit();
       invalidate("players");
       toast({ title: "Success", description: "Manager assigned successfully" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to assign manager", variant: "destructive" });
     }
   };
@@ -800,7 +802,7 @@ export function useAppData() {
       await batch.commit();
       invalidate("goals", "assists", "yellowCards", "redCards", "attendance");
       toast({ title: "Success", description: "Match statistics recorded" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to record stats", variant: "destructive" });
     }
   };
@@ -830,7 +832,7 @@ export function useAppData() {
         affectedPlayerIds,
       );
       toast({ title: "Success", description: "Match events cleared" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to clear events", variant: "destructive" });
     }
   };
@@ -866,7 +868,7 @@ export function useAppData() {
     try {
       await updateDoc(doc(db, "match_records", id), dbUpdates);
       toast({ title: "Success", description: "Record updated" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to update record", variant: "destructive" });
     }
   };
