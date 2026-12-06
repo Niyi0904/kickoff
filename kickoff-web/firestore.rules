@@ -73,7 +73,9 @@ service cloud.firestore {
 
     match /matches/{matchId} {
       allow read:  if true;
-      allow write: if isLeagueManager(); // Team managers cannot modify matches
+      // Team managers cannot modify matches. `kickoffAt` is a normal field
+      // written here by league managers (derived from scheduledDate + time).
+      allow write: if isLeagueManager();
     }
 
     // ─────────────────────────────────────────────────────────
@@ -107,12 +109,41 @@ service cloud.firestore {
     }
 
     // ─────────────────────────────────────────────────────────
+    // Match Lineups (per-match lineups)
+    //
+    // Reads are public, but ALL writes go through the server route
+    // `/api/lineups/save` (Admin SDK). That route is the single
+    // authoritative enforcement point: it verifies the caller's role,
+    // the lock window, the roster, and derived suspensions before
+    // writing. Denying direct client writes closes the SDK/console
+    // bypass that client-side checks could never prevent.
+    // ─────────────────────────────────────────────────────────
+
+    match /match_lineups/{lineupId} {
+      allow read:  if true;
+      allow write: if false;
+    }
+
+    // ─────────────────────────────────────────────────────────
     // Suspension Logics (League Manager Only)
     // ─────────────────────────────────────────────────────────
 
     match /suspensions/{suspensionId} {
       allow read: if isAuthenticated();
       allow write: if isLeagueManager();
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // Player Transfers (audit trail — League Manager Only)
+    // One immutable record per transfer. League managers may
+    // create/delete for corrections; nobody else can write.
+    // ─────────────────────────────────────────────────────────
+
+    match /transfers/{transferId} {
+      allow read:   if isAuthenticated();
+      allow create: if isLeagueManager();
+      allow update: if isLeagueManager();
+      allow delete: if isLeagueManager();
     }
 
     // ─────────────────────────────────────────────────────────

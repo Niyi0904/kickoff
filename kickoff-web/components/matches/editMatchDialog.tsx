@@ -39,6 +39,12 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
     yellows: [] as string[],
     reds: [] as string[]
   });
+  const [playerMinutes, setPlayerMinutes] = useState({
+    goals: [] as string[],
+    assists: [] as string[],
+    yellows: [] as string[],
+    reds: [] as string[]
+  });
   const [presentPlayerIds, setPresentPlayerIds] = useState<string[]>([]);
 
   const evaluateSuspensions = useEvaluateSuspensions();
@@ -67,29 +73,42 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
         keyMoments: match.keyMoments || ""
       });
 
-      // 3. Helper function to sort events by team (Home first, then Away)
-      // This ensures data aligns perfectly with your UI rendering order
+      // 3. Helper function to sort events by team (Home first, then Away).
+      // Returns player IDs AND their minutes built in the SAME pass and order,
+      // so index i in minutes always lines up with index i in playerIds.
       const syncEventStats = (eventArray: any[]) => {
         const matchEvents = eventArray.filter(e => e.matchId === match.id);
-        
-        const homeEvents = matchEvents
-          .filter(e => e.teamId === match.homeTeamId)
-          .map(e => e.playerId);
-          
-        const awayEvents = matchEvents
-          .filter(e => e.teamId === match.awayTeamId)
-          .map(e => e.playerId);
 
         // Combine: [HomePlayer1, HomePlayer2, AwayPlayer1, AwayPlayer2]
-        return [...homeEvents, ...awayEvents];
+        const orderedEvents = [
+          ...matchEvents.filter(e => e.teamId === match.homeTeamId),
+          ...matchEvents.filter(e => e.teamId === match.awayTeamId),
+        ];
+
+        return {
+          playerIds: orderedEvents.map(e => e.playerId),
+          minutes: orderedEvents.map(e => (e.minute !== null && e.minute !== undefined ? String(e.minute) : "")),
+        };
       };
 
-      // 4. Update Player Stats state
+      // 4. Update Player Stats + Minutes state
+      const goalSync = syncEventStats(goals);
+      const assistSync = syncEventStats(assists);
+      const yellowSync = syncEventStats(yellowCards);
+      const redSync = syncEventStats(redCards);
+
       setPlayerStats({
-        goals: syncEventStats(goals),
-        assists: syncEventStats(assists),
-        yellows: syncEventStats(yellowCards),
-        reds: syncEventStats(redCards),
+        goals: goalSync.playerIds,
+        assists: assistSync.playerIds,
+        yellows: yellowSync.playerIds,
+        reds: redSync.playerIds,
+      });
+
+      setPlayerMinutes({
+        goals: goalSync.minutes,
+        assists: assistSync.minutes,
+        yellows: yellowSync.minutes,
+        reds: redSync.minutes,
       });
 
       setPresentPlayerIds(
@@ -114,6 +133,27 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
       return { ...prev, [type]: newList };
     });
   };
+
+  const updateMinute = (type: 'goals' | 'assists' | 'yellows' | 'reds', index: number, value: string) => {
+    setPlayerMinutes(prev => {
+      const newList = [...prev[type]];
+      newList[index] = value;
+      return { ...prev, [type]: newList };
+    });
+  };
+
+  // Only the rows that are actually rendered (and therefore saved) are validated.
+  const invalidMinuteSections = {
+    goals: playerMinutes.goals.slice(0, matchForm.homeScore + matchForm.awayScore).some(m => !isMinuteValid(m)),
+    assists: playerMinutes.assists.slice(0, matchForm.homeAssists + matchForm.awayAssists).some(m => !isMinuteValid(m)),
+    yellows: playerMinutes.yellows.slice(0, matchForm.homeYellows + matchForm.awayYellows).some(m => !isMinuteValid(m)),
+    reds: playerMinutes.reds.slice(0, matchForm.homeReds + matchForm.awayReds).some(m => !isMinuteValid(m)),
+  };
+  const hasInvalidMinute =
+    invalidMinuteSections.goals ||
+    invalidMinuteSections.assists ||
+    invalidMinuteSections.yellows ||
+    invalidMinuteSections.reds;
 
   const toggleAttendance = (playerId: string, checked: boolean) => {
     setPresentPlayerIds(prev => (
@@ -165,11 +205,24 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
       await deleteMatchEvents(match.id);
       
       if (matchForm.status === 'played') {
+        // Zip each player with its OWN minute (and team) BEFORE filtering, so a
+        // blank slot never shifts a minute onto the wrong player. Each event is
+        // a { playerId, teamId, minute } pair; minute is null when left blank.
+        const buildEvents = (ids: string[], minutes: string[], limit: number) =>
+          ids
+            .slice(0, limit)
+            .map((pid, i) => ({
+              playerId: pid,
+              teamId: players.find(p => p.id === pid)?.teamId || "",
+              minute: toMinuteNumber(minutes[i]),
+            }))
+            .filter(e => !!e.playerId);
+
         const statsToRecord = {
-          goals: playerStats.goals.slice(0, matchForm.homeScore + matchForm.awayScore).filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
-          assists: playerStats.assists.slice(0, matchForm.homeAssists + matchForm.awayAssists).filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
-          yellows: playerStats.yellows.slice(0, matchForm.homeYellows + matchForm.awayYellows).filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
-          reds: playerStats.reds.slice(0, matchForm.homeReds + matchForm.awayReds).filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
+          goals:   buildEvents(playerStats.goals,   playerMinutes.goals,   matchForm.homeScore + matchForm.awayScore),
+          assists: buildEvents(playerStats.assists, playerMinutes.assists, matchForm.homeAssists + matchForm.awayAssists),
+          yellows: buildEvents(playerStats.yellows, playerMinutes.yellows, matchForm.homeYellows + matchForm.awayYellows),
+          reds:    buildEvents(playerStats.reds,    playerMinutes.reds,    matchForm.homeReds + matchForm.awayReds),
           attendance: presentPlayerIds.map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "", present: true })),
         };
         await recordMatchStats(match.id, matchForm.matchDay, statsToRecord);
@@ -329,125 +382,201 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
                   {/* 1. GOALS */}
                   <div className="space-y-4">
                     <h3 className="font-bold text-sm uppercase flex items-center gap-2">⚽ Goal Scorers</h3>
-                    <div className="grid grid-cols-2 gap-8">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b">{homeTeam?.name}</p>
                         {Array.from({ length: matchForm.homeScore }).map((_, i) => (
-                          <SearchablePlayerSelect
-                            key={`hg-${i}`}
-                            value={playerStats.goals[i]}
-                            onChange={(v: string) => updatePlayerList('goals', i, v)}
-                            players={homePlayers}
-                            placeholder="Scorer"
-                          />
+                          <div key={`hg-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.goals[i]}
+                                onChange={(v: string) => updatePlayerList('goals', i, v)}
+                                players={homePlayers}
+                                placeholder="Scorer"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.goals[i] ?? ""}
+                              onChange={(v) => updateMinute('goals', i, v)}
+                              invalid={!isMinuteValid(playerMinutes.goals[i])}
+                            />
+                          </div>
                         ))}
                       </div>
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b">{awayTeam?.name}</p>
                         {Array.from({ length: matchForm.awayScore }).map((_, i) => (
-                          <SearchablePlayerSelect
-                            key={`ag-${i}`}
-                            value={playerStats.goals[matchForm.homeScore + i]}
-                            onChange={(v: string) => updatePlayerList('goals', matchForm.homeScore + i, v)}
-                            players={awayPlayers}
-                            placeholder="Scorer"
-                          />
+                          <div key={`ag-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.goals[matchForm.homeScore + i]}
+                                onChange={(v: string) => updatePlayerList('goals', matchForm.homeScore + i, v)}
+                                players={awayPlayers}
+                                placeholder="Scorer"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.goals[matchForm.homeScore + i] ?? ""}
+                              onChange={(v) => updateMinute('goals', matchForm.homeScore + i, v)}
+                              invalid={!isMinuteValid(playerMinutes.goals[matchForm.homeScore + i])}
+                            />
+                          </div>
                         ))}
                       </div>
                     </div>
+                    {invalidMinuteSections.goals && (
+                      <p className="text-xs font-semibold text-red-500">Minute must be 1-120</p>
+                    )}
                   </div>
 
                   {/* 2. ASSISTS */}
                   <div className="space-y-4">
                     <h3 className="font-bold text-sm uppercase text-blue-500 flex items-center gap-2">👟 Assists</h3>
-                    <div className="grid grid-cols-2 gap-8">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b text-blue-500">{homeTeam?.name}</p>
                         {Array.from({ length: matchForm.homeAssists }).map((_, i) => (
-                          <SearchablePlayerSelect 
-                            key={`ha-${i}`} 
-                            value={playerStats.assists[i]} 
-                            onChange={(v: string) => updatePlayerList('assists', i, v)}
-                            players={homePlayers}
-                            placeholder="Assister"
-                          />
+                          <div key={`ha-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.assists[i]}
+                                onChange={(v: string) => updatePlayerList('assists', i, v)}
+                                players={homePlayers}
+                                placeholder="Assister"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.assists[i] ?? ""}
+                              onChange={(v) => updateMinute('assists', i, v)}
+                              invalid={!isMinuteValid(playerMinutes.assists[i])}
+                            />
+                          </div>
                         ))}
                       </div>
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b text-blue-500">{awayTeam?.name}</p>
                         {Array.from({ length: matchForm.awayAssists }).map((_, i) => (
-                          <SearchablePlayerSelect 
-                            key={`aa-${i}`} 
-                            value={playerStats.assists[matchForm.homeAssists + i]} 
-                            onChange={(v: string) => updatePlayerList('assists', matchForm.homeAssists + i, v)}
-                            players={awayPlayers}
-                            placeholder="Assister"
-                          />
+                          <div key={`aa-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.assists[matchForm.homeAssists + i]}
+                                onChange={(v: string) => updatePlayerList('assists', matchForm.homeAssists + i, v)}
+                                players={awayPlayers}
+                                placeholder="Assister"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.assists[matchForm.homeAssists + i] ?? ""}
+                              onChange={(v) => updateMinute('assists', matchForm.homeAssists + i, v)}
+                              invalid={!isMinuteValid(playerMinutes.assists[matchForm.homeAssists + i])}
+                            />
+                          </div>
                         ))}
                       </div>
                     </div>
+                    {invalidMinuteSections.assists && (
+                      <p className="text-xs font-semibold text-red-500">Minute must be 1-120</p>
+                    )}
                   </div>
 
                   {/* 3. YELLOW CARDS */}
                   <div className="space-y-4">
                     <h3 className="font-bold text-sm uppercase text-yellow-600 flex items-center gap-2">🟨 Yellow Cards</h3>
-                    <div className="grid grid-cols-2 gap-8">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b text-yellow-600">{homeTeam?.name}</p>
                         {Array.from({ length: matchForm.homeYellows }).map((_, i) => (
-                          <SearchablePlayerSelect 
-                            key={`hy-${i}`} 
-                            value={playerStats.yellows[i]} 
-                            onChange={(v: string) => updatePlayerList('yellows', i, v)}
-                            players={homePlayers}
-                            placeholder="Select Player"
-                          />
+                          <div key={`hy-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.yellows[i]}
+                                onChange={(v: string) => updatePlayerList('yellows', i, v)}
+                                players={homePlayers}
+                                placeholder="Select Player"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.yellows[i] ?? ""}
+                              onChange={(v) => updateMinute('yellows', i, v)}
+                              invalid={!isMinuteValid(playerMinutes.yellows[i])}
+                            />
+                          </div>
                         ))}
                       </div>
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b text-yellow-600">{awayTeam?.name}</p>
                         {Array.from({ length: matchForm.awayYellows }).map((_, i) => (
-                          <SearchablePlayerSelect 
-                            key={`ay-${i}`} 
-                            value={playerStats.yellows[matchForm.homeYellows + i]} 
-                            onChange={(v: string) => updatePlayerList('yellows', matchForm.homeYellows + i, v)}
-                            players={awayPlayers}
-                            placeholder="Select Player"
-                          />
+                          <div key={`ay-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.yellows[matchForm.homeYellows + i]}
+                                onChange={(v: string) => updatePlayerList('yellows', matchForm.homeYellows + i, v)}
+                                players={awayPlayers}
+                                placeholder="Select Player"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.yellows[matchForm.homeYellows + i] ?? ""}
+                              onChange={(v) => updateMinute('yellows', matchForm.homeYellows + i, v)}
+                              invalid={!isMinuteValid(playerMinutes.yellows[matchForm.homeYellows + i])}
+                            />
+                          </div>
                         ))}
                       </div>
                     </div>
+                    {invalidMinuteSections.yellows && (
+                      <p className="text-xs font-semibold text-red-500">Minute must be 1-120</p>
+                    )}
                   </div>
 
                   {/* 4. RED CARDS */}
                   <div className="space-y-4">
                     <h3 className="font-bold text-sm uppercase text-red-600 flex items-center gap-2">🟥 Red Cards</h3>
-                    <div className="grid grid-cols-2 gap-8">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b text-red-600">{homeTeam?.name}</p>
                         {Array.from({ length: matchForm.homeReds }).map((_, i) => (
-                          <SearchablePlayerSelect 
-                            key={`hr-${i}`} 
-                            value={playerStats.reds[i]} 
-                            onChange={(v: string) => updatePlayerList('reds', i, v)}
-                            players={homePlayers}
-                            placeholder="Select Player"
-                          />
+                          <div key={`hr-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.reds[i]}
+                                onChange={(v: string) => updatePlayerList('reds', i, v)}
+                                players={homePlayers}
+                                placeholder="Select Player"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.reds[i] ?? ""}
+                              onChange={(v) => updateMinute('reds', i, v)}
+                              invalid={!isMinuteValid(playerMinutes.reds[i])}
+                            />
+                          </div>
                         ))}
                       </div>
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold uppercase border-b text-red-600">{awayTeam?.name}</p>
                         {Array.from({ length: matchForm.awayReds }).map((_, i) => (
-                          <SearchablePlayerSelect 
-                            key={`ar-${i}`} 
-                            value={playerStats.reds[matchForm.homeReds + i]} 
-                            onChange={(v: string) => updatePlayerList('reds', matchForm.homeReds + i, v)}
-                            players={awayPlayers}
-                            placeholder="Select Player"
-                          />
+                          <div key={`ar-${i}`} className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <SearchablePlayerSelect
+                                value={playerStats.reds[matchForm.homeReds + i]}
+                                onChange={(v: string) => updatePlayerList('reds', matchForm.homeReds + i, v)}
+                                players={awayPlayers}
+                                placeholder="Select Player"
+                              />
+                            </div>
+                            <MinuteInput
+                              value={playerMinutes.reds[matchForm.homeReds + i] ?? ""}
+                              onChange={(v) => updateMinute('reds', matchForm.homeReds + i, v)}
+                              invalid={!isMinuteValid(playerMinutes.reds[matchForm.homeReds + i])}
+                            />
+                          </div>
                         ))}
                       </div>
                     </div>
+                    {invalidMinuteSections.reds && (
+                      <p className="text-xs font-semibold text-red-500">Minute must be 1-120</p>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -500,7 +629,7 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
             ) : step === 2 ? (
               <Button className="w-full h-12 text-md font-bold bg-indigo-600 text-white" onClick={() => setStep(3)}>Match Report & Commentary <ChevronRight className="ml-2 w-4 h-4"/></Button>
             ) : (
-              <Button className="w-full h-12 text-md font-bold bg-green-600 shadow-lg" onClick={handleUpdate} disabled={loading}>{loading ? "Saving..." : "Finalize Changes"}</Button>
+              <Button className="w-full h-12 text-md font-bold bg-green-600 shadow-lg" onClick={handleUpdate} disabled={loading || hasInvalidMinute}>{loading ? "Saving..." : "Finalize Changes"}</Button>
             )}
           </div>
         </div>
@@ -551,6 +680,34 @@ function SearchablePlayerSelect({ value, onChange, players, placeholder }: any) 
         </Command>
       </PopoverContent>
     </Popover>
+  );
+}
+
+function isMinuteValid(raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === "") return true;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 120;
+}
+
+function toMinuteNumber(raw: string | undefined): number | null {
+  if (raw === undefined || raw.trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function MinuteInput({ value, onChange, invalid }: { value: string; onChange: (value: string) => void; invalid?: boolean }) {
+  return (
+    <Input
+      type="number"
+      min={1}
+      max={120}
+      step={1}
+      inputMode="numeric"
+      placeholder="Min"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className={cn("w-[4.5rem] shrink-0 bg-background", invalid && "border-red-500 focus-visible:ring-red-500")}
+    />
   );
 }
 

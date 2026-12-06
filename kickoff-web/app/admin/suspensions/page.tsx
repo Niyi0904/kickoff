@@ -4,10 +4,9 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  ShieldAlert, ShieldCheck, CheckCircle2,
-  AlertTriangle, ChevronRight, Clock, Gavel
+  ShieldAlert, ShieldCheck, Clock, Gavel, RefreshCw
 } from 'lucide-react';
-import { useActiveSuspensions, useOverrideSuspension } from '@/app/hooks/useSuspensions';
+import { useActiveSuspensions, useOverrideSuspension, useReconcileSuspensions } from '@/app/hooks/useSuspensions';
 import { useDataContext } from '@/app/context/DataContext';
 import { useAuthContext } from '@/app/context/AuthContext';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
@@ -18,7 +17,6 @@ import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { getInitials, cn } from '@/lib/utils';
 import { Suspension } from '@/lib/suspensions';
-import { formatDistanceToNow } from 'date-fns';
 
 export default function SuspensionsPage() {
   return (
@@ -29,10 +27,11 @@ export default function SuspensionsPage() {
 }
 
 function SuspensionsContent() {
-  const { isAdmin } = useAuthContext();
+  const { isAdmin, leagueId } = useAuthContext();
   const { players, teams } = useDataContext();
-  const { data: suspensions = [], isLoading } = useActiveSuspensions();
+  const { data: suspensions = [], isLoading } = useActiveSuspensions(leagueId);
   const overrideMutation = useOverrideSuspension();
+  const reconcileMutation = useReconcileSuspensions();
 
   const [overrideTarget, setOverrideTarget] = useState<Suspension | null>(null);
   const [overrideNote, setOverrideNote]     = useState('');
@@ -79,16 +78,28 @@ function SuspensionsContent() {
           </p>
         </div>
 
-        <div className={cn(
-          'flex items-center gap-2 px-4 py-2 rounded-xl border text-sm font-semibold',
-          suspensions.length > 0
-            ? 'bg-destructive/10 border-destructive/30 text-destructive'
-            : 'bg-green-500/10 border-green-500/30 text-green-600'
-        )}>
-          {suspensions.length > 0
-            ? <><ShieldAlert className="w-4 h-4" /> {suspensions.length} Active</>
-            : <><ShieldCheck className="w-4 h-4" /> All Clear</>
-          }
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => reconcileMutation.mutate()}
+            disabled={reconcileMutation.isPending}
+            className="gap-2"
+          >
+            <RefreshCw className={cn('w-4 h-4', reconcileMutation.isPending && 'animate-spin')} />
+            Recompute
+          </Button>
+          <div className={cn(
+            'flex items-center gap-2 px-4 py-2 rounded-xl border text-sm font-semibold',
+            suspensions.length > 0
+              ? 'bg-destructive/10 border-destructive/30 text-destructive'
+              : 'bg-green-500/10 border-green-500/30 text-green-600'
+          )}>
+            {suspensions.length > 0
+              ? <><ShieldAlert className="w-4 h-4" /> {suspensions.length} Active</>
+              : <><ShieldCheck className="w-4 h-4" /> All Clear</>
+            }
+          </div>
         </div>
       </motion.div>
 

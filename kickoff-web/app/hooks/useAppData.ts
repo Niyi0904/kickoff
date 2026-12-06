@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useMemo } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { db } from "@/lib/firebase";
 import {
   collection,
@@ -17,14 +17,40 @@ import {
   serverTimestamp,
   getDoc,
   runTransaction,
+  Timestamp,
 } from "firebase/firestore";
 import { useToast } from "@/app/hooks/use-toast";
+import { combineKickoff } from "@/lib/kickoff";
 import { getAuth } from "firebase/auth";
+import {
+  transferPlayer as transferPlayerLib,
+  getTransfers,
+  type Transfer,
+  type TeamHistoryEntry,
+} from "@/lib/transfers";
+import { queueSuspensionReconcile } from "@/lib/suspensionClient";
+
+/**
+ * Fire-and-forget: ask the server to recompute derived suspensions after cards,
+ * match status or kickoff data change. Enforcement does not depend on this —
+ * the lineup-save route derives from source cards at save time — but it keeps
+ * the stored suspensions collection (badges + admin panel) in sync.
+ */
+async function requestSuspensionReconcile(
+  leagueId: string | null | undefined,
+  playerIds?: string[],
+) {
+  if (!leagueId) return;
+  try {
+    await queueSuspensionReconcile(leagueId, playerIds);
+  } catch (error) {
+    console.warn("Suspension reconcile request failed:", error);
+  }
+}
 
 // ─────────────────────────────────────────────
 // Interfaces
 // ─────────────────────────────────────────────
-
 export interface Player {
   id: string;
   name: string;
@@ -35,7 +61,9 @@ export interface Player {
   photo?: string | null;
   linkedUserId?: string | null;
   leagueId?: string | null;
-  deletedAt?: any;
+  deletedAt?: Timestamp | null;
+  /** Ordered stints at teams. Open stint has left_at === null. */
+  teamHistory?: TeamHistoryEntry[];
 }
 
 export interface Team {
@@ -47,6 +75,10 @@ export interface Team {
   primaryColor: string;
   founded: string;
   stadium: string;
+  /** Preferred formation, e.g. "4-3-3". Null → auto-derived default. */
+  formation?: string | null;
+  /** Player id per formation slot (index-aligned). Null → auto-derived XI. */
+  lineup?: string[] | null;
 }
 
 export interface MatchRecord {
@@ -60,6 +92,8 @@ export interface MatchRecord {
   yellowCards: number;
   redCards: number;
   minutesPlayed: number;
+  /** Team the player represented in this match (time-locked). */
+  teamId?: string;
 }
 
 export interface Match {
@@ -80,10 +114,12 @@ export interface Match {
   leagueId?: string;
   /** Manual position of this match within its match day (drag-to-reorder). */
   order?: number;
-  createdAt: any;
+  createdAt: Timestamp | null;
   time?: string;
   status: 'upcoming' | 'live' | 'played';
   scheduledDate?: string;
+  /** Kickoff instant (UTC) derived from scheduledDate + time. Null when unknown. */
+  kickoffAt?: Timestamp | null;
   report?: string;
   keyMoments?: string;
   // Live match fields
@@ -110,7 +146,11 @@ export interface PlayerEvent {
   matchId: string;
   matchDay: number;
   teamId: string;
-  timestamp: any;
+  /** Time-locked snapshot of the player's team when the event was recorded. */
+  team_id_at_match?: string;
+  /** Optional minute the event occurred. Null/absent for legacy events. */
+  minute?: number | null;
+  timestamp: Timestamp | null;
 }
 
 export interface MatchAttendance {
@@ -120,7 +160,7 @@ export interface MatchAttendance {
   matchDay: number;
   teamId: string;
   present: boolean;
-  timestamp: any;
+  timestamp: Timestamp | null;
 }
 
 // ─────────────────────────────────────────────
@@ -136,6 +176,7 @@ export const QUERY_KEYS = {
   yellowCards: ['yellowCards'] as const,
   redCards:    ['redCards']    as const,
   attendance:  ['attendance']  as const,
+  transfers:   ['transfers']   as const,
 };
 
 // ─────────────────────────────────────────────
@@ -156,6 +197,8 @@ async function fetchTeams(): Promise<Team[]> {
       primaryColor: t.primary_color ?? t.primaryColor ?? "",
       founded: t.founded ?? "",
       stadium: t.stadium ?? "",
+      formation: t.formation ?? null,
+      lineup: t.lineup ?? null,
     };
   });
 }
@@ -176,6 +219,7 @@ async function fetchPlayers(): Promise<Player[]> {
       linkedUserId: p.linkedUserId ?? null,
       leagueId: p.leagueId ?? null,
       deletedAt: p.deletedAt ?? null,
+      teamHistory: Array.isArray(p.team_history) ? p.team_history : [],
     };
   });
 }
@@ -200,6 +244,10 @@ async function fetchAttendance(): Promise<MatchAttendance[]> {
   return snap.docs.map((d) => ({ id: d.id, ...d.data() } as MatchAttendance));
 }
 
+async function fetchTransfers(): Promise<Transfer[]> {
+  return getTransfers();
+}
+
 // ─────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────
@@ -215,6 +263,15 @@ function calculatePoints(match: Partial<Match>) {
   if (h > a) return { home: 3, away: 0 };
   if (h < a) return { home: 0, away: 3 };
   return { home: 1, away: 1 };
+}
+
+// Derive the stored kickoff instant from a match's scheduled date + time.
+function timestampFromSchedule(
+  scheduledDate?: string | null,
+  time?: string | null,
+): Timestamp | null {
+  const kickoff = combineKickoff(scheduledDate, time);
+  return kickoff ? Timestamp.fromDate(kickoff) : null;
 }
 
 // ─────────────────────────────────────────────
@@ -249,6 +306,9 @@ export function useAppData() {
 
   const { data: attendance = [] } =
     useQuery({ queryKey: QUERY_KEYS.attendance, queryFn: fetchAttendance, staleTime: 1000 * 60 * 2 });
+
+  const { data: transfers = [] } =
+    useQuery({ queryKey: QUERY_KEYS.transfers, queryFn: fetchTransfers, staleTime: 1000 * 60 * 2 });
 
   const loading = teamsLoading || playersLoading || matchesLoading;
 
@@ -286,6 +346,7 @@ export function useAppData() {
       const userInfo = await getCurrentUserRole();
       const isLeagueManager = userInfo?.role === 'league_manager' || userInfo?.role === 'admin';
       const approved = isLeagueManager || false;
+      const leagueId = userInfo?.leagueId ?? null;
 
       const docRef = await addDoc(collection(db, "teams"), {
         name: team.name,
@@ -294,6 +355,7 @@ export function useAppData() {
         founded: team.founded,
         primary_color: team.primaryColor,
         logo: team.logo ?? null,
+        ...(leagueId ? { leagueId } : {}),
         approved: approved,
         createdAt: serverTimestamp(),
       });
@@ -370,7 +432,7 @@ export function useAppData() {
       invalidate("teams");
       toast({ title: "Success", description: "Team deleted successfully" });
       return { error: null };
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to delete team", variant: "destructive" });
       return { error: "Failed to delete from database" };
     }
@@ -440,8 +502,43 @@ export function useAppData() {
       await batch.commit();
       invalidate("players");
       toast({ title: "Success", description: "Manager assigned successfully" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to assign manager", variant: "destructive" });
+    }
+  };
+
+  // ── Transfer a player between teams ────────────────────────────────────
+  // Preserves career stats (derived from events), closes/opens team_history,
+  // and carries active suspensions over to the new team.
+  const transferPlayer = async (payload: {
+    playerId: string;
+    fromTeamId: string;
+    toTeamId: string;
+    notes?: string;
+  }) => {
+    try {
+      const userInfo = await getCurrentUserRole();
+      if (!userInfo?.uid) {
+        toast({ title: "Error", description: "Not authenticated", variant: "destructive" });
+        return { error: "Not authenticated" };
+      }
+      const id = await transferPlayerLib(
+        payload.playerId,
+        payload.fromTeamId,
+        payload.toTeamId,
+        userInfo.uid,
+        payload.notes,
+      );
+      invalidate("players", "transfers");
+      toast({ title: "Transfer complete", description: "Player moved and career stats preserved." });
+      return { id, error: null };
+    } catch (error) {
+      toast({
+        title: "Transfer failed",
+        description: error instanceof Error ? error.message : "Failed to transfer player",
+        variant: "destructive",
+      });
+      return { error };
     }
   };
 
@@ -459,6 +556,7 @@ export function useAppData() {
         const docRef = await addDoc(matchesRef, {
           ...matchData,
           ...(leagueId ? { leagueId } : {}),
+          kickoffAt: matchData.kickoffAt ?? timestampFromSchedule(matchData.scheduledDate, matchData.time),
           deletedAt: null,
           createdAt: serverTimestamp(),
           homePoints: calculatePoints(matchData).home,
@@ -497,6 +595,7 @@ export function useAppData() {
         transaction.set(newRef, {
           ...matchData,
           ...(leagueId ? { leagueId } : {}),
+          kickoffAt: matchData.kickoffAt ?? timestampFromSchedule(matchData.scheduledDate, matchData.time),
           matchDay:    newMatchDay,
           homePoints,
           awayPoints,
@@ -525,8 +624,25 @@ export function useAppData() {
         dbUpdates.homePoints = h > a ? 3 : h === a ? 1 : 0;
         dbUpdates.awayPoints = a > h ? 3 : a === h ? 1 : 0;
       }
+      if (updates.scheduledDate !== undefined || updates.time !== undefined) {
+        const current = matches.find((m) => m.id === matchId);
+        const scheduledDate = updates.scheduledDate ?? current?.scheduledDate;
+        const time = updates.time ?? current?.time;
+        dbUpdates.kickoffAt =
+          updates.kickoffAt ?? timestampFromSchedule(scheduledDate, time);
+      }
       await updateDoc(doc(db, "matches", matchId), dbUpdates);
       invalidate("matches");
+      if (
+        updates.status !== undefined ||
+        updates.scheduledDate !== undefined ||
+        updates.time !== undefined ||
+        updates.kickoffAt !== undefined
+      ) {
+        const currentLeagueId =
+          updates.leagueId ?? matches.find((m) => m.id === matchId)?.leagueId;
+        void requestSuspensionReconcile(currentLeagueId);
+      }
       toast({ title: "Success", description: "Match updated successfully" });
       return { error: null };
     } catch (error) {
@@ -552,6 +668,9 @@ export function useAppData() {
 
       await batch.commit();
       invalidate("matches", "goals", "assists", "yellowCards", "redCards", "attendance");
+      void requestSuspensionReconcile(
+        matches.find((m) => m.id === matchId)?.leagueId,
+      );
       toast({ title: "Success", description: "Match deleted" });
       return { error: null };
     } catch (error) {
@@ -571,6 +690,7 @@ export function useAppData() {
         batch.set(ref, {
           ...fixture,
           ...(leagueId && !fixture.leagueId ? { leagueId } : {}),
+          kickoffAt: fixture.kickoffAt ?? timestampFromSchedule(fixture.scheduledDate, fixture.time),
           deletedAt: null,
           createdAt: serverTimestamp(),
         });
@@ -655,30 +775,34 @@ export function useAppData() {
     matchId: string,
     matchDay: number,
     stats: {
-      goals:   { playerId: string; teamId: string }[];
-      assists: { playerId: string; teamId: string }[];
-      yellows: { playerId: string; teamId: string }[];
-      reds:    { playerId: string; teamId: string }[];
+      goals:   { playerId: string; teamId: string; minute?: number | null }[];
+      assists: { playerId: string; teamId: string; minute?: number | null }[];
+      yellows: { playerId: string; teamId: string; minute?: number | null }[];
+      reds:    { playerId: string; teamId: string; minute?: number | null }[];
       attendance?: { playerId: string; teamId: string; present: boolean }[];
     }
   ) => {
     try {
       const userInfo = await getCurrentUserRole();
-      const leagueId = userInfo?.leagueId ?? null;
+      const matchSnap = await getDoc(doc(db, "matches", matchId));
+      const matchLeagueId = matchSnap.exists()
+        ? (matchSnap.data().leagueId as string | undefined)
+        : undefined;
+      const leagueId = matchLeagueId ?? userInfo?.leagueId ?? null;
       const batch = writeBatch(db);
       const ts = serverTimestamp();
       const eventBase = { deletedAt: null, ...(leagueId ? { leagueId } : {}) };
 
-      stats.goals.forEach((g) =>   batch.set(doc(collection(db, "goals")),        { ...g, matchId, matchDay, timestamp: ts, ...eventBase }));
-      stats.assists.forEach((a) =>  batch.set(doc(collection(db, "assists")),      { ...a, matchId, matchDay, timestamp: ts, ...eventBase }));
-      stats.yellows.forEach((y) =>  batch.set(doc(collection(db, "yellow_cards")), { ...y, matchId, matchDay, timestamp: ts, ...eventBase }));
-      stats.reds.forEach((r) =>     batch.set(doc(collection(db, "red_cards")),    { ...r, matchId, matchDay, timestamp: ts, ...eventBase }));
-      stats.attendance?.forEach((a) => batch.set(doc(collection(db, "match_attendance")), { ...a, matchId, matchDay, timestamp: ts, ...eventBase }));
+      stats.goals.forEach((g) =>   batch.set(doc(collection(db, "goals")),        { ...g, minute: g.minute ?? null, matchId, matchDay, team_id_at_match: g.teamId, timestamp: ts, ...eventBase }));
+      stats.assists.forEach((a) =>  batch.set(doc(collection(db, "assists")),      { ...a, minute: a.minute ?? null, matchId, matchDay, team_id_at_match: a.teamId, timestamp: ts, ...eventBase }));
+      stats.yellows.forEach((y) =>  batch.set(doc(collection(db, "yellow_cards")), { ...y, minute: y.minute ?? null, matchId, matchDay, team_id_at_match: y.teamId, timestamp: ts, ...eventBase }));
+      stats.reds.forEach((r) =>     batch.set(doc(collection(db, "red_cards")),    { ...r, minute: r.minute ?? null, matchId, matchDay, team_id_at_match: r.teamId, timestamp: ts, ...eventBase }));
+      stats.attendance?.forEach((a) => batch.set(doc(collection(db, "match_attendance")), { ...a, matchId, matchDay, team_id_at_match: a.teamId, timestamp: ts, ...eventBase }));
 
       await batch.commit();
       invalidate("goals", "assists", "yellowCards", "redCards", "attendance");
       toast({ title: "Success", description: "Match statistics recorded" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to record stats", variant: "destructive" });
     }
   };
@@ -691,11 +815,24 @@ export function useAppData() {
         )
       );
       const batch = writeBatch(db);
+      const affectedPlayerIds = Array.from(
+        new Set(
+          snaps
+            .flatMap((snap) => snap.docs.map((d) => d.data().playerId))
+            .filter(
+              (id): id is string => typeof id === "string" && id.length > 0,
+            ),
+        ),
+      );
       snaps.forEach((snap) => snap.docs.forEach((d) => batch.delete(d.ref)));
       await batch.commit();
       invalidate("goals", "assists", "yellowCards", "redCards", "attendance");
+      void requestSuspensionReconcile(
+        matches.find((m) => m.id === matchId)?.leagueId,
+        affectedPlayerIds,
+      );
       toast({ title: "Success", description: "Match events cleared" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to clear events", variant: "destructive" });
     }
   };
@@ -731,7 +868,7 @@ export function useAppData() {
     try {
       await updateDoc(doc(db, "match_records", id), dbUpdates);
       toast({ title: "Success", description: "Record updated" });
-    } catch (error) {
+    } catch {
       toast({ title: "Error", description: "Failed to update record", variant: "destructive" });
     }
   };
@@ -810,13 +947,18 @@ export function useAppData() {
   const getTeamPlayers = (teamId: string) => players.filter((p) => p.teamId === teamId);
   const getTeamManager = (teamId: string) => players.find((p) => p.teamId === teamId && p.isManager);
 
-  // O(1) per call — reads from pre-indexed maps, no array scanning
-  const getPlayerStats = useCallback((playerId: string) => {
-    const playerGoals   = goalsByPlayer.get(playerId)   ?? [];
-    const playerAssists = assistsByPlayer.get(playerId) ?? [];
-    const playerYellows = yellowsByPlayer.get(playerId) ?? [];
-    const playerReds    = redsByPlayer.get(playerId)    ?? [];
-    const playerAttendance = attendanceByPlayer.get(playerId) ?? [];
+  // O(1) per call — reads from pre-indexed maps, no array scanning.
+  // Pass a teamId to get per-team stats; omit (or null) for all-time career stats.
+  // The team a player represented is read from the time-locked snapshot.
+  const getPlayerStats = useCallback((playerId: string, teamId?: string | null) => {
+    const belongs = (e: { teamId?: string; team_id_at_match?: string }) =>
+      !teamId || (e.team_id_at_match ?? e.teamId) === teamId;
+
+    const playerGoals   = (goalsByPlayer.get(playerId)   ?? []).filter(belongs);
+    const playerAssists = (assistsByPlayer.get(playerId) ?? []).filter(belongs);
+    const playerYellows = (yellowsByPlayer.get(playerId) ?? []).filter(belongs);
+    const playerReds    = (redsByPlayer.get(playerId)    ?? []).filter(belongs);
+    const playerAttendance = (attendanceByPlayer.get(playerId) ?? []).filter(belongs);
 
     const matchIds = new Set([
       ...playerAttendance.map((a) => a.matchId),
@@ -901,11 +1043,22 @@ export function useAppData() {
       ...playerReds.map((r) => r.matchId),
     ]);
 
+    // Time-lock: resolve the player's team per match from the event snapshot,
+    // not from their current team. This keeps historical matches correct
+    // after a transfer (player still shown with their team at match time).
+    const teamByMatch = new Map<string, string>();
+    const recordTeam = (e: { matchId: string; teamId?: string; team_id_at_match?: string }) => {
+      const t = e.team_id_at_match ?? e.teamId;
+      if (t && !teamByMatch.has(e.matchId)) teamByMatch.set(e.matchId, t);
+    };
+    [...playerGoals, ...playerAssists, ...playerYellows, ...playerReds, ...playerAttendance].forEach(recordTeam);
+
     return Array.from(matchIds).map((mId) => {
       const match = matchesById.get(mId);
       if (!match) return null;
 
-      const playerTeamId = players.find((p) => p.id === playerId)?.teamId;
+      const playerTeamId = teamByMatch.get(mId)
+        ?? players.find((p) => p.id === playerId)?.teamId;
       const opponentId   = match.homeTeamId === playerTeamId ? match.awayTeamId : match.homeTeamId;
       const opponentName = teamsById.get(opponentId)?.name ?? "Unknown Opponent";
       const rawDate      = match.createdAt?.seconds
@@ -929,6 +1082,7 @@ export function useAppData() {
         yellowCards:   matchYellows,
         redCards:      matchReds,
         minutesPlayed: match.minutesPlayed || 90,
+        teamId:        playerTeamId,
       };
     }).filter(Boolean) as MatchRecord[];
   }, [goalsByPlayer, assistsByPlayer, yellowsByPlayer, redsByPlayer, attendanceByPlayer, matchesById, teamsById, players]);
@@ -937,12 +1091,13 @@ export function useAppData() {
     // Data
     teams, players, matches, loading,
     goals, assists, yellowCards, redCards, attendance,
+    transfers,
     // Pre-computed (use these directly in components where possible)
     standings, topScorers,
     // Team
     addTeam, updateTeam, deleteTeam, approveTeam,
     // Player
-    addPlayer, updatePlayer, deletePlayer, setManager,
+    addPlayer, updatePlayer, deletePlayer, setManager, transferPlayer,
     // Match
     addMatch, addMatchesBatch, updateMatch, deleteMatch, deleteAllMatches,
     reorderMatches,

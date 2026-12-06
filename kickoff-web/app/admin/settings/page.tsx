@@ -37,7 +37,7 @@ function SettingsSection({
     children,
     delay = 0,
 }: {
-    icon: React.ElementType;
+    icon: React.ComponentType<{ className?: string }>;
     title: string;
     description: string;
     children: React.ReactNode;
@@ -134,6 +134,7 @@ function SettingsContent() {
     const [pointsDraw, setPointsDraw] = useState('1');
     const [pointsLoss, setPointsLoss] = useState('0');
     const [yellowsPerBan, setYellowsPerBan] = useState('3');
+    const [lineupLockHours, setLineupLockHours] = useState('24');
 
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
     const [hasChanges, setHasChanges] = useState(false);
@@ -154,6 +155,7 @@ function SettingsContent() {
         setPointsDraw(String(settings.pointsDraw ?? 1));
         setPointsLoss(String(settings.pointsLoss ?? 0));
         setYellowsPerBan(String(settings.yellowsPerBan ?? 3));
+        setLineupLockHours(String(settings.lineupLockHours ?? 24));
         setHasChanges(false);
     }, [settings]);
 
@@ -174,6 +176,7 @@ function SettingsContent() {
                 pointsDraw: Number(pointsDraw),
                 pointsLoss: Number(pointsLoss),
                 yellowsPerBan: Number(yellowsPerBan),
+                lineupLockHours: Number(lineupLockHours),
             }, { merge: true });
 
             // Invalidate the settings cache so all components get fresh values
@@ -477,6 +480,31 @@ function SettingsContent() {
                         </p>
                     </div>
                 </SettingRow>
+
+                <SettingRow
+                    label="Lineup Lock Window"
+                    hint="Hours before kickoff that team managers can no longer edit lineups"
+                >
+                    <div className="flex items-center gap-3">
+                        <div className="relative w-28">
+                            <Clock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+                            <Input
+                                type="number"
+                                min="0"
+                                max="168"
+                                value={lineupLockHours}
+                                onChange={(e) => { setLineupLockHours(e.target.value); markChanged(); }}
+                                className="pl-9 bg-background border-border focus:border-primary font-bold"
+                            />
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                            Team managers can edit lineups until{' '}
+                            <span className="font-semibold text-accent">{lineupLockHours}</span> hour
+                            {lineupLockHours === '1' ? '' : 's'} before kickoff.
+                            League managers can always override.
+                        </p>
+                    </div>
+                </SettingRow>
             </SettingsSection>
 
             {/* ── Bottom save bar ─────────────────────────────────────────── */}
@@ -505,6 +533,7 @@ function SettingsContent() {
                                 setPointsDraw(String(settings.pointsDraw ?? 1));
                                 setPointsLoss(String(settings.pointsLoss ?? 0));
                                 setYellowsPerBan(String(settings.yellowsPerBan ?? 3));
+                                setLineupLockHours(String(settings.lineupLockHours ?? 24));
                                 setHasChanges(false);
                             }}
                         >

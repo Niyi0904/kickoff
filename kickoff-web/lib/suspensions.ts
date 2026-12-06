@@ -1,225 +1,442 @@
 // lib/suspensions.ts
-// Pure Firestore functions for the suspension system.
-// No React — fully testable, usable in Cloud Functions later.
+// Firestore data layer for suspensions.
+//
+// The authoritative logic lives in lib/suspensionEngine.ts (pure). This file
+// only does I/O: scoped reads, reconciliation writes, and admin overrides.
 
 import {
-  collection, doc, getDocs, addDoc, updateDoc,
-  query, where, orderBy, serverTimestamp, writeBatch,
+  collection,
+  doc,
+  documentId,
   getDoc,
+  getDocs,
+  query,
+  where,
+  orderBy,
+  serverTimestamp,
+  updateDoc,
+  writeBatch,
+  Timestamp,
 } from 'firebase/firestore';
 import { db } from './firebase';
+import type { TeamHistoryEntry } from './transfers';
+import {
+  buildSuspensions,
+  diffSuspensions,
+  existingSuspensionKey,
+  isActiveSuspension,
+  type CardEvent,
+  type ClubStint,
+  type DerivedSuspension,
+  type MatchEvent,
+  type SuspensionReason,
+  type SuspensionStatus,
+} from './suspensionEngine';
+
+export type { SuspensionReason, SuspensionStatus };
 
 // ─────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────
 
-export type SuspensionReason = 'yellow_accumulation' | 'red_card';
-export type SuspensionStatus = 'active' | 'served' | 'overridden';
-
 export interface Suspension {
-  id:             string;
-  playerId:       string;
-  reason:         SuspensionReason;
-  triggerMatchId: string;   // match that triggered the suspension
-  matchesBanned:  number;   // total matches to sit out
-  matchesServed:  number;   // matches already served
-  active:         boolean;
-  status:         SuspensionStatus;
-  createdAt:      any;
-  overriddenBy?:  string;   // admin UID who overrode
-  overrideNote?:  string;   // reason for override
-  overriddenAt?:  any;
+  id: string;
+  playerId: string;
+  leagueId?: string | null;
+  reason: SuspensionReason;
+  triggerMatchId: string;
+  triggerMatchDay?: number;
+  triggerKickoffAt?: number | null;
+  triggerTeamId?: string | null;
+  matchesBanned: number;
+  matchesServed: number;
+  servedMatchIds?: string[];
+  active: boolean;
+  status: SuspensionStatus;
+  createdAt?: unknown;
+  overriddenBy?: string;
+  overrideNote?: string;
+  overriddenAt?: unknown;
+  voidedAt?: unknown;
 }
 
 export interface SuspensionCheck {
-  isSuspended:   boolean;
-  suspension:    Suspension | null;
-  matchesLeft:   number;
+  isSuspended: boolean;
+  suspension: Suspension | null;
+  matchesLeft: number;
+  /** True when the check failed (display should not claim "eligible"). */
+  error?: boolean;
+}
+
+const BATCH_LIMIT = 400;
+const IN_LIMIT = 10;
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/** Resolve a Firestore timestamp-ish value to epoch milliseconds. */
+export function toMillis(value: unknown): number | null {
+  if (value == null) return null;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  const v = value as {
+    toMillis?: () => number;
+    toDate?: () => Date;
+    seconds?: number;
+  };
+  if (typeof v.toMillis === 'function') return v.toMillis();
+  if (typeof v.toDate === 'function') {
+    const d = v.toDate();
+    return Number.isNaN(d.getTime()) ? null : d.getTime();
+  }
+  if (typeof v.seconds === 'number') return v.seconds * 1000;
+  return null;
+}
+
+function mapSuspension(id: string, data: Record<string, unknown>): Suspension {
+  return { id, ...(data as Omit<Suspension, 'id'>) } as Suspension;
 }
 
 // ─────────────────────────────────────────────
-// Check if a player is currently suspended
+// Reads
 // ─────────────────────────────────────────────
-export async function checkPlayerSuspension(playerId: string): Promise<SuspensionCheck> {
+
+/** All currently-blocking suspensions, optionally scoped to a league. */
+export async function getActiveSuspensions(leagueId?: string | null): Promise<Suspension[]> {
+  const constraints = [where('active', '==', true)];
+  if (leagueId) constraints.push(where('leagueId', '==', leagueId));
+  const q = query(
+    collection(db, 'suspensions'),
+    ...constraints,
+    orderBy('createdAt', 'desc'),
+  );
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => mapSuspension(d.id, d.data()))
+    .filter((s) => isActiveSuspension(s));
+}
+
+/** Every suspension a player has, newest first (optionally league-scoped). */
+export async function getPlayerSuspensions(
+  playerId: string,
+  leagueId?: string | null,
+): Promise<Suspension[]> {
+  const constraints = [where('playerId', '==', playerId)];
+  if (leagueId) constraints.push(where('leagueId', '==', leagueId));
+  const q = query(
+    collection(db, 'suspensions'),
+    ...constraints,
+    orderBy('createdAt', 'desc'),
+  );
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => mapSuspension(d.id, d.data()));
+}
+
+/**
+ * Check whether a player is currently suspended.
+ * Picks the suspension with the most matches remaining.
+ */
+export async function checkPlayerSuspension(
+  playerId: string,
+  leagueId?: string | null,
+): Promise<SuspensionCheck> {
   try {
-    const q = query(
-      collection(db, 'suspensions'),
-      where('playerId', '==', playerId),
-      where('active', '==', true),
+    const constraints = [where('playerId', '==', playerId), where('active', '==', true)];
+    if (leagueId) constraints.push(where('leagueId', '==', leagueId));
+    const snap = await getDocs(query(collection(db, 'suspensions'), ...constraints));
+
+    const blocking = snap.docs
+      .map((d) => mapSuspension(d.id, d.data()))
+      .filter((s) => isActiveSuspension(s));
+
+    if (blocking.length === 0) {
+      return { isSuspended: false, suspension: null, matchesLeft: 0 };
+    }
+
+    blocking.sort(
+      (a, b) =>
+        b.matchesBanned - b.matchesServed - (a.matchesBanned - a.matchesServed),
     );
-    const snap = await getDocs(q);
-
-    if (snap.empty) return { isSuspended: false, suspension: null, matchesLeft: 0 };
-
-    const suspDoc  = snap.docs[0];
-    const susp     = { id: suspDoc.id, ...suspDoc.data() } as Suspension;
-    const matchesLeft = susp.matchesBanned - susp.matchesServed;
-
-    return { isSuspended: matchesLeft > 0, suspension: susp, matchesLeft };
+    const suspension = blocking[0];
+    return {
+      isSuspended: true,
+      suspension,
+      matchesLeft: Math.max(0, suspension.matchesBanned - suspension.matchesServed),
+    };
   } catch {
-    return { isSuspended: false, suspension: null, matchesLeft: 0 };
+    // Display-layer failure: don't claim eligibility, but don't throw either.
+    return { isSuspended: false, suspension: null, matchesLeft: 0, error: true };
   }
 }
 
 // ─────────────────────────────────────────────
-// Get all active suspensions (for admin panel)
+// Reconcile (derive from source events and diff)
 // ─────────────────────────────────────────────
-export async function getActiveSuspensions(): Promise<Suspension[]> {
-  const q = query(
-    collection(db, 'suspensions'),
-    where('active', '==', true),
-    orderBy('createdAt', 'desc'),
-  );
-  const snap = await getDocs(q);
-  return snap.docs.map(d => ({ id: d.id, ...d.data() }) as Suspension);
+
+export interface ReconcileResult {
+  players: number;
+  created: number;
+  updated: number;
+  voided: number;
 }
 
-// ─────────────────────────────────────────────
-// Get all suspensions for a specific player
-// ─────────────────────────────────────────────
-export async function getPlayerSuspensions(playerId: string): Promise<Suspension[]> {
-  const q = query(
-    collection(db, 'suspensions'),
-    where('playerId', '==', playerId),
-    orderBy('createdAt', 'desc'),
-  );
-  const snap = await getDocs(q);
-  return snap.docs.map(d => ({ id: d.id, ...d.data() }) as Suspension);
+function toStints(history: unknown): ClubStint[] {
+  if (!Array.isArray(history)) return [];
+  return history
+    .map((raw) => {
+      const e = raw as Partial<TeamHistoryEntry> & {
+        teamId?: string;
+        joinedAt?: unknown;
+        leftAt?: unknown;
+      };
+      const teamId = e.team_id ?? e.teamId;
+      if (!teamId) return null;
+      return {
+        teamId,
+        joinedAt: toMillis(e.joined_at ?? e.joinedAt),
+        leftAt: toMillis(e.left_at ?? e.leftAt),
+      } satisfies ClubStint;
+    })
+    .filter((v): v is ClubStint => v !== null);
 }
 
-// ─────────────────────────────────────────────
-// Create a suspension
-// Called automatically after recording match stats
-// ─────────────────────────────────────────────
-export async function createSuspension(
-  playerId:       string,
-  reason:         SuspensionReason,
-  triggerMatchId: string,
-  matchesBanned:  number = 1,
-): Promise<string> {
-  const ref = await addDoc(collection(db, 'suspensions'), {
-    playerId,
-    reason,
-    triggerMatchId,
-    matchesBanned,
-    matchesServed: 0,
-    active:        true,
-    status:        'active' as SuspensionStatus,
-    createdAt:     serverTimestamp(),
-  });
-  return ref.id;
-}
-
-// ─────────────────────────────────────────────
-// Evaluate whether a match event should trigger a suspension
-// Called after recording yellow/red cards for a match
-// ─────────────────────────────────────────────
-export async function evaluateSuspensions(
-  matchId:      string,
-  playerIds:    { yellows: string[]; reds: string[] },
-  yellowsPerBan: number = 3,
-): Promise<{ created: string[]; errors: string[] }> {
-  const created: string[] = [];
-  const errors:  string[] = [];
-
-  // ── Red cards — instant 1-match ban ───────────────────────────────────
-  for (const playerId of playerIds.reds) {
-    try {
-      // Check if suspension already exists for this match + player
-      const existing = query(
-        collection(db, 'suspensions'),
-        where('playerId',       '==', playerId),
-        where('triggerMatchId', '==', matchId),
-        where('reason',         '==', 'red_card'),
-      );
-      const existingSnap = await getDocs(existing);
-      if (!existingSnap.empty) continue;
-
-      const id = await createSuspension(playerId, 'red_card', matchId, 1);
-      created.push(id);
-    } catch (e: any) {
-      errors.push(`Red card suspension failed for ${playerId}: ${e.message}`);
-    }
-  }
-
-  // ── Yellow card accumulation ───────────────────────────────────────────
-  for (const playerId of playerIds.yellows) {
-    try {
-      // Count ALL yellow cards for this player across all matches
-      const yellowSnap = await getDocs(
-        query(collection(db, 'yellow_cards'), where('playerId', '==', playerId))
-      );
-      const totalYellows = yellowSnap.size;
-
-      // A ban triggers when total yellows is an exact multiple of yellowsPerBan
-      if (totalYellows > 0 && totalYellows % yellowsPerBan === 0) {
-        // Check if suspension already exists for this threshold
-        const existing = query(
-          collection(db, 'suspensions'),
-          where('playerId',       '==', playerId),
-          where('triggerMatchId', '==', matchId),
-          where('reason',         '==', 'yellow_accumulation'),
-        );
-        const existingSnap = await getDocs(existing);
-        if (!existingSnap.empty) continue;
-
-        const id = await createSuspension(playerId, 'yellow_accumulation', matchId, 1);
-        created.push(id);
-      }
-    } catch (e: any) {
-      errors.push(`Yellow accumulation check failed for ${playerId}: ${e.message}`);
-    }
-  }
-
-  return { created, errors };
-}
-
-// ─────────────────────────────────────────────
-// Mark a suspension as served (called when a match is played)
-// Pass in all player IDs who participated in the match
-// ─────────────────────────────────────────────
-export async function markSuspensionsServed(participatingPlayerIds: string[]): Promise<void> {
-  if (participatingPlayerIds.length === 0) return;
-
-  const batch = writeBatch(db);
-
-  for (const playerId of participatingPlayerIds) {
-    const q = query(
-      collection(db, 'suspensions'),
-      where('playerId', '==', playerId),
-      where('active',   '==', true),
+async function fetchDocsByIds(
+  collectionName: string,
+  ids: string[],
+): Promise<Map<string, Record<string, unknown>>> {
+  const out = new Map<string, Record<string, unknown>>();
+  if (ids.length === 0) return out;
+  for (const part of chunk(ids, IN_LIMIT)) {
+    const snap = await getDocs(
+      query(collection(db, collectionName), where(documentId(), 'in', part)),
     );
-    const snap = await getDocs(q);
+    snap.docs.forEach((d) => out.set(d.id, d.data()));
+  }
+  return out;
+}
 
-    snap.docs.forEach(d => {
-      const susp = d.data() as Suspension;
-      const newServed = susp.matchesServed + 1;
-      const isFullyServed = newServed >= susp.matchesBanned;
+async function fetchSuspensionsByPlayerIds(
+  playerIds: string[],
+): Promise<Suspension[]> {
+  const out: Suspension[] = [];
+  for (const part of chunk(playerIds, IN_LIMIT)) {
+    const snap = await getDocs(
+      query(collection(db, 'suspensions'), where('playerId', 'in', part)),
+    );
+    snap.docs.forEach((d) => out.push(mapSuspension(d.id, d.data())));
+  }
+  return out;
+}
 
-      batch.update(d.ref, {
-        matchesServed: newServed,
-        active:        !isFullyServed,
-        status:        isFullyServed ? 'served' : 'active',
+async function fetchYellowsPerBan(): Promise<number> {
+  const snap = await getDoc(doc(db, 'settings', 'league'));
+  const value = snap.exists() ? snap.data()?.yellowsPerBan : undefined;
+  return typeof value === 'number' && value >= 1 ? value : 3;
+}
+
+/**
+ * Recompute suspensions for a league from the source of truth (cards + matches
+ * + club stints) and write the diff. Idempotent: safe to run repeatedly.
+ *
+ * When `playerIds` is omitted, every player who has a card in the league is
+ * reconciled. Players without cards cannot have a derived suspension.
+ */
+export async function reconcileSuspensions(options: {
+  leagueId: string;
+  playerIds?: string[];
+}): Promise<ReconcileResult> {
+  const { leagueId } = options;
+
+  const [yellowSnap, redSnap, matchSnap, yellowsPerBan] = await Promise.all([
+    getDocs(query(collection(db, 'yellow_cards'), where('leagueId', '==', leagueId))),
+    getDocs(query(collection(db, 'red_cards'), where('leagueId', '==', leagueId))),
+    getDocs(query(collection(db, 'matches'), where('leagueId', '==', leagueId))),
+    fetchYellowsPerBan(),
+  ]);
+
+  const yellowCards: CardEvent[] = yellowSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      playerId: data.playerId,
+      matchId: data.matchId,
+      teamId: data.team_id_at_match ?? data.teamId ?? null,
+      leagueId: data.leagueId ?? null,
+      deletedAt: data.deletedAt ?? null,
+    };
+  });
+
+  const redCards: CardEvent[] = redSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      playerId: data.playerId,
+      matchId: data.matchId,
+      teamId: data.team_id_at_match ?? data.teamId ?? null,
+      leagueId: data.leagueId ?? null,
+      deletedAt: data.deletedAt ?? null,
+      reason: data.reason ?? null,
+    };
+  });
+
+  const matches: MatchEvent[] = matchSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      leagueId: data.leagueId ?? leagueId,
+      matchDay: data.matchDay ?? 0,
+      kickoffAt: toMillis(data.kickoffAt),
+      status: data.status ?? 'upcoming',
+      homeTeamId: data.homeTeamId,
+      awayTeamId: data.awayTeamId,
+      deletedAt: data.deletedAt ?? null,
+    };
+  });
+
+  const targetIds = options.playerIds?.length
+    ? Array.from(new Set(options.playerIds))
+    : Array.from(
+        new Set(
+          [...yellowCards, ...redCards].map((c) => c.playerId).filter(Boolean),
+        ),
+      );
+
+  if (targetIds.length === 0) {
+    return { players: 0, created: 0, updated: 0, voided: 0 };
+  }
+
+  const [players, existing] = await Promise.all([
+    fetchDocsByIds('players', targetIds),
+    fetchSuspensionsByPlayerIds(targetIds),
+  ]);
+
+  const cardsByPlayer = (cards: CardEvent[]) => {
+    const map = new Map<string, CardEvent[]>();
+    for (const c of cards) {
+      const list = map.get(c.playerId) ?? [];
+      list.push(c);
+      map.set(c.playerId, list);
+    }
+    return map;
+  };
+  const yellowByPlayer = cardsByPlayer(yellowCards);
+  const redByPlayer = cardsByPlayer(redCards);
+
+  const creates: DerivedSuspension[] = [];
+  const updates: DerivedSuspension[] = [];
+  const voids: string[] = [];
+
+  for (const playerId of targetIds) {
+    const player = players.get(playerId) ?? {};
+    const derived = buildSuspensions({
+      playerId,
+      leagueId,
+      matches,
+      yellowCards: yellowByPlayer.get(playerId) ?? [],
+      redCards: redByPlayer.get(playerId) ?? [],
+      stints: toStints(player.teamHistory ?? player.team_history),
+      currentTeamId:
+        (player.teamId as string | undefined) ??
+        (player.team_id as string | undefined) ??
+        null,
+      policy: { yellowsPerBan },
+    });
+
+    const diff = diffSuspensions(
+      existing
+        .filter((s) => s.playerId === playerId)
+        .map((s) => ({
+          id: s.id,
+          status: s.status,
+          active: s.active,
+          key: existingSuspensionKey(s),
+        })),
+      derived,
+    );
+    creates.push(...diff.creates);
+    updates.push(...diff.updates);
+    voids.push(...diff.voided);
+  }
+
+  const createdAt = serverTimestamp();
+  const ops: Array<() => void> = [];
+
+  const payload = (s: DerivedSuspension, isCreate: boolean) => ({
+    playerId: s.playerId,
+    leagueId: s.leagueId,
+    reason: s.reason,
+    triggerMatchId: s.triggerMatchId,
+    triggerMatchDay: s.triggerMatchDay,
+    triggerKickoffAt:
+      s.triggerKickoffAt != null ? Timestamp.fromMillis(s.triggerKickoffAt) : null,
+    triggerTeamId: s.triggerTeamId,
+    matchesBanned: s.matchesBanned,
+    matchesServed: s.matchesServed,
+    servedMatchIds: s.servedMatchIds,
+    active: s.active,
+    status: s.status,
+    ...(isCreate ? { createdAt } : {}),
+  });
+
+  for (const s of creates) {
+    ops.push(() => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'suspensions', s.id), payload(s, true));
+      return batch.commit();
+    });
+  }
+  for (const s of updates) {
+    ops.push(() => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'suspensions', s.id), payload(s, false), { merge: true });
+      return batch.commit();
+    });
+  }
+  for (const id of voids) {
+    ops.push(() => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'suspensions', id), {
+        active: false,
+        status: 'voided',
+        voidedAt: serverTimestamp(),
       });
+      return batch.commit();
     });
   }
 
-  await batch.commit();
+  // Chunk operations so we never exceed Firestore batch limits.
+  for (const part of chunk(ops, BATCH_LIMIT)) {
+    await Promise.all(part.map((run) => run()));
+  }
+
+  return {
+    players: targetIds.length,
+    created: creates.length,
+    updated: updates.length,
+    voided: voids.length,
+  };
 }
 
 // ─────────────────────────────────────────────
-// Admin override — lift a suspension
+// Admin override — lift a suspension (audited)
 // ─────────────────────────────────────────────
+
 export async function overrideSuspension(
   suspensionId: string,
-  adminUid:     string,
-  note:         string,
+  adminUid: string,
+  note: string,
 ): Promise<void> {
   await updateDoc(doc(db, 'suspensions', suspensionId), {
-    active:        false,
-    status:        'overridden' as SuspensionStatus,
-    overriddenBy:  adminUid,
-    overrideNote:  note,
-    overriddenAt:  serverTimestamp(),
+    active: false,
+    status: 'overridden',
+    overriddenBy: adminUid,
+    overrideNote: note,
+    overriddenAt: serverTimestamp(),
   });
 }

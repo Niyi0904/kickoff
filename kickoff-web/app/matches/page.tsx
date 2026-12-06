@@ -1,5 +1,6 @@
 'use client';
 
+import Link from "next/link";
 import { motion, AnimatePresence, Reorder, useDragControls } from "framer-motion";
 import { ClipboardList, Clock, Calendar, Plus, Trophy, MoreVertical, Trash2, Edit2, Sparkles, AlertTriangle, GripVertical } from "lucide-react";
 import { useAppContext } from "@/app/context/AppDataContext";
@@ -670,8 +671,8 @@ function MatchCard({ match, teams, isAdmin, onEdit, onDelete, onViewDetails }: a
       )}
 
       <div className="mt-6 flex justify-end">
-        <Button variant="outline" size="sm" onClick={() => onViewDetails(match)}>
-          View Details
+        <Button variant="outline" size="sm" asChild>
+          <Link href={`/matches/${match.id}`}>View Details</Link>
         </Button>
       </div>
 
