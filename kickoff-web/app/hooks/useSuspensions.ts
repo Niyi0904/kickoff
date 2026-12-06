@@ -3,34 +3,36 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useAuthContext } from '@/app/context/AuthContext';
-import { useLeagueSettings } from './use-leagueSettings';
 import {
   getActiveSuspensions,
   getPlayerSuspensions,
-  evaluateSuspensions,
   overrideSuspension,
   checkPlayerSuspension,
-  Suspension,
-  SuspensionCheck,
+  type Suspension,
+  type SuspensionCheck,
 } from '@/lib/suspensions';
+import { queueSuspensionReconcile } from '@/lib/suspensionClient';
 import { useToast } from './use-toast';
 
 // ─────────────────────────────────────────────
-// Query keys
+// Query keys (league-scoped to avoid cross-league caching)
 // ─────────────────────────────────────────────
 export const SUSPENSION_KEYS = {
-  all:    ['suspensions', 'active']    as const,
-  player: (id: string) => ['suspensions', 'player', id] as const,
-  check:  (id: string) => ['suspensions', 'check',  id] as const,
+  all: (leagueId?: string | null) =>
+    ['suspensions', 'active', leagueId ?? 'all'] as const,
+  player: (id: string, leagueId?: string | null) =>
+    ['suspensions', 'player', id, leagueId ?? 'all'] as const,
+  check: (id: string, leagueId?: string | null) =>
+    ['suspensions', 'check', id, leagueId ?? 'all'] as const,
 };
 
 // ─────────────────────────────────────────────
 // All active suspensions — used in admin panel
 // ─────────────────────────────────────────────
-export function useActiveSuspensions() {
+export function useActiveSuspensions(leagueId?: string | null) {
   return useQuery({
-    queryKey: SUSPENSION_KEYS.all,
-    queryFn:  getActiveSuspensions,
+    queryKey: SUSPENSION_KEYS.all(leagueId),
+    queryFn: () => getActiveSuspensions(leagueId),
     staleTime: 1000 * 60 * 2,
   });
 }
@@ -38,11 +40,11 @@ export function useActiveSuspensions() {
 // ─────────────────────────────────────────────
 // Suspensions for a specific player — used on player profile
 // ─────────────────────────────────────────────
-export function usePlayerSuspensions(playerId: string) {
+export function usePlayerSuspensions(playerId: string, leagueId?: string | null) {
   return useQuery({
-    queryKey: SUSPENSION_KEYS.player(playerId),
-    queryFn:  () => getPlayerSuspensions(playerId),
-    enabled:  !!playerId,
+    queryKey: SUSPENSION_KEYS.player(playerId, leagueId),
+    queryFn: () => getPlayerSuspensions(playerId, leagueId),
+    enabled: !!playerId,
     staleTime: 1000 * 60 * 2,
   });
 }
@@ -51,45 +53,82 @@ export function usePlayerSuspensions(playerId: string) {
 // Check if a single player is suspended
 // Used in player cards and match dialogs
 // ─────────────────────────────────────────────
-export function usePlayerSuspensionCheck(playerId: string) {
-  return useQuery({
-    queryKey: SUSPENSION_KEYS.check(playerId),
-    queryFn:  () => checkPlayerSuspension(playerId),
-    enabled:  !!playerId,
+export function usePlayerSuspensionCheck(
+  playerId: string,
+  leagueId?: string | null,
+) {
+  return useQuery<SuspensionCheck>({
+    queryKey: SUSPENSION_KEYS.check(playerId, leagueId),
+    queryFn: () => checkPlayerSuspension(playerId, leagueId),
+    enabled: !!playerId,
     staleTime: 1000 * 60 * 2,
   });
 }
 
 // ─────────────────────────────────────────────
-// Evaluate + create suspensions after a match
-// Called from recordMatchStats flow
+// Reconcile suspensions after recording match events.
+//
+// Enforcement never depends on this running: the lineup-save route derives
+// suspensions from source cards at save time. This keeps the stored
+// suspensions collection (admin panel + badges) in sync.
 // ─────────────────────────────────────────────
 export function useEvaluateSuspensions() {
-  const queryClient   = useQueryClient();
-  const { settings }  = useLeagueSettings();
-  const { toast }     = useToast();
+  const queryClient = useQueryClient();
+  const { leagueId } = useAuthContext();
+  const { toast } = useToast();
 
   return useMutation({
     mutationFn: ({
       matchId,
       playerIds,
     }: {
-      matchId:   string;
+      matchId: string;
       playerIds: { yellows: string[]; reds: string[] };
-    }) => evaluateSuspensions(matchId, playerIds, settings.yellowsPerBan),
+    }) =>
+      queueSuspensionReconcile(
+        leagueId,
+        Array.from(
+          new Set([...playerIds.yellows, ...playerIds.reds].filter(Boolean)),
+        ),
+        matchId,
+      ),
 
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['suspensions'] });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: 'Suspension sync failed',
+        description: error.message,
+        variant: 'destructive',
+      });
+    },
+  });
+}
+
+// ─────────────────────────────────────────────
+// Admin recompute — rebuild every suspension in the league
+// ─────────────────────────────────────────────
+export function useReconcileSuspensions() {
+  const queryClient = useQueryClient();
+  const { leagueId } = useAuthContext();
+  const { toast } = useToast();
+
+  return useMutation({
+    mutationFn: () => queueSuspensionReconcile(leagueId),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['suspensions'] });
-      if (result.created.length > 0) {
-        toast({
-          title:       '⚠️ Suspension issued',
-          description: `${result.created.length} player(s) have been automatically suspended.`,
-          variant:     'default',
-        });
-      }
-      if (result.errors.length > 0) {
-        console.error('Suspension evaluation errors:', result.errors);
-      }
+      toast({
+        title: 'Suspensions recomputed',
+        description: `${result?.created ?? 0} created · ${result?.updated ?? 0} updated · ${result?.voided ?? 0} voided.`,
+      });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: 'Recompute failed',
+        description: error.message,
+        variant: 'destructive',
+      });
     },
   });
 }
@@ -99,8 +138,8 @@ export function useEvaluateSuspensions() {
 // ─────────────────────────────────────────────
 export function useOverrideSuspension() {
   const queryClient = useQueryClient();
-  const { user }    = useAuthContext();
-  const { toast }   = useToast();
+  const { user } = useAuthContext();
+  const { toast } = useToast();
 
   return useMutation({
     mutationFn: ({
@@ -108,7 +147,7 @@ export function useOverrideSuspension() {
       note,
     }: {
       suspensionId: string;
-      note:         string;
+      note: string;
     }) => overrideSuspension(suspensionId, user!.uid, note),
 
     onSuccess: () => {
@@ -120,3 +159,5 @@ export function useOverrideSuspension() {
     },
   });
 }
+
+export type { Suspension, SuspensionCheck };

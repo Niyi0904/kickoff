@@ -14,6 +14,8 @@ export interface LeagueSettings {
   pointsDraw:     number;
   pointsLoss:     number;
   yellowsPerBan:  number;
+  /** Hours before kickoff that team-manager lineup edits close. */
+  lineupLockHours: number;
 }
 
 export const DEFAULT_SETTINGS: LeagueSettings = {
@@ -26,6 +28,7 @@ export const DEFAULT_SETTINGS: LeagueSettings = {
   pointsDraw:     1,
   pointsLoss:     0,
   yellowsPerBan:  3,
+  lineupLockHours: 24,
 };
 
 async function fetchLeagueSettings(): Promise<LeagueSettings> {
@@ -48,6 +51,7 @@ async function fetchLeagueSettings(): Promise<LeagueSettings> {
     pointsDraw:     d.pointsDraw     ?? DEFAULT_SETTINGS.pointsDraw,
     pointsLoss:     d.pointsLoss     ?? DEFAULT_SETTINGS.pointsLoss,
     yellowsPerBan:  d.yellowsPerBan  ?? DEFAULT_SETTINGS.yellowsPerBan,
+    lineupLockHours: d.lineupLockHours ?? DEFAULT_SETTINGS.lineupLockHours,
   };
 }
 
@@ -71,5 +75,6 @@ export function useLeagueSettings() {
     matchDay:      settings.matchDay,
     defaultTime:   settings.defaultTime,
     yellowsPerBan: settings.yellowsPerBan,
+    lineupLockHours: settings.lineupLockHours,
   };
 }

@@ -11,3 +11,10 @@
 CLAUDE.local.md
 # End: ritual init
 serviceAccountKey.json
+
+# Firebase emulator artifacts
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+emulator-data/

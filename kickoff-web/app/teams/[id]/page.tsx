@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import { useParams, useRouter } from "next/navigation";
 import { motion } from "framer-motion";
@@ -15,6 +15,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { FormationEditor } from "@/components/formation/FormationEditor";
 import { resolveFormation } from "@/lib/formation";
+import { isLineupLocked, resolveKickoffAt } from "@/lib/kickoff";
+import { useLeagueSettings } from "@/app/hooks/use-leagueSettings";
 import { format } from "date-fns";
 
 const Pitch3D = dynamic(() => import("@/components/formation/Pitch3D"), {
@@ -27,8 +29,21 @@ const Pitch3D = dynamic(() => import("@/components/formation/Pitch3D"), {
 export default function TeamProfile() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const { teams, getTeamPlayers, getTeamManager, matches, goals, assists, isAdmin } = useAppContext();
+  const { teams, getTeamPlayers, getTeamManager, matches, goals, assists, isAdmin, role, teamId } = useAppContext();
+  const { settings } = useLeagueSettings();
   const [editorOpen, setEditorOpen] = useState(false);
+
+  const nextMatch = useMemo(() => {
+    const upcoming = matches.filter(
+      (m) => (m.homeTeamId === id || m.awayTeamId === id) && m.status !== "played",
+    );
+    if (upcoming.length === 0) return null;
+    const kickoffMs = (match: (typeof upcoming)[number]) => {
+      const kickoff = resolveKickoffAt(match);
+      return kickoff ? kickoff.getTime() : Number.POSITIVE_INFINITY;
+    };
+    return [...upcoming].sort((a, b) => kickoffMs(a) - kickoffMs(b))[0];
+  }, [matches, id]);
 
   const team = teams.find((t) => t.id === id);
   if (!team) return <div className="p-20 text-center">Team not found</div>;
@@ -36,6 +51,13 @@ export default function TeamProfile() {
   const teamPlayers = getTeamPlayers(team.id);
   const manager = getTeamManager(team.id);
   const { formation, lineup } = resolveFormation(team, teamPlayers);
+
+  const isOwnTeamManager = role === "team_manager" && teamId === team.id;
+
+  const nextMatchLocked = nextMatch
+    ? isLineupLocked(resolveKickoffAt(nextMatch), settings.lineupLockHours)
+    : false;
+  const showEditLineup = isOwnTeamManager && !!nextMatch && !nextMatchLocked;
 
   // 1. Calculate Team Stats
   const teamMatches = matches.filter(m => (m.homeTeamId === id || m.awayTeamId === id) && m.status === "played");
@@ -113,16 +135,30 @@ export default function TeamProfile() {
                 <span className="flex items-center gap-2">
                   <LayoutGrid className="w-4 h-4 text-primary" /> Formation
                 </span>
-                {isAdmin && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="gap-1 text-xs"
-                    onClick={() => setEditorOpen(true)}
-                  >
-                    <Pencil className="w-3 h-3" /> Edit
-                  </Button>
-                )}
+                <div className="flex items-center gap-1">
+                  {showEditLineup && nextMatch && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="gap-1 text-xs"
+                      onClick={() =>
+                        router.push(`/matches/${nextMatch.id}?editLineup=${team.id}`)
+                      }
+                    >
+                      <Pencil className="w-3 h-3" /> Edit Lineup
+                    </Button>
+                  )}
+                  {isAdmin && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="gap-1 text-xs"
+                      onClick={() => setEditorOpen(true)}
+                    >
+                      <Pencil className="w-3 h-3" /> Edit
+                    </Button>
+                  )}
+                </div>
               </CardTitle>
             </CardHeader>
             <CardContent>
