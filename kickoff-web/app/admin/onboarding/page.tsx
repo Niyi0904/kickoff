@@ -169,15 +169,22 @@ function OnboardingContent() {
         // ── Same email sending logic you already had ──────────
         if (sendEmail) {
           try {
-            const emailRes = await fetch('/api/send-invite', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ email: inviteEmail, inviteCode: res.inviteCode, role: inviteRole }),
-            });
-            if (!emailRes.ok) {
-              toast({ title: 'Warning', description: 'Invite created but email failed to send. Share the code manually.', variant: 'destructive' });
+            const token = await user?.getIdToken();
+            if (!token) {
+              toast({ title: 'Error', description: "You don't have permission to send invites.", variant: 'destructive' });
             } else {
-              toast({ title: 'Success', description: 'Invite created and sent via email!' });
+              const emailRes = await fetch('/api/send-invite', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                body: JSON.stringify({ inviteCode: res.inviteCode }),
+              });
+              if (emailRes.status === 401 || emailRes.status === 403) {
+                toast({ title: 'Error', description: "You don't have permission to send invites.", variant: 'destructive' });
+              } else if (!emailRes.ok) {
+                toast({ title: 'Warning', description: 'Invite created but email failed to send. Share the code manually.', variant: 'destructive' });
+              } else {
+                toast({ title: 'Success', description: 'Invite created and sent via email!' });
+              }
             }
           } catch {
             toast({ title: 'Warning', description: `Invite created: ${res.inviteCode}. Email failed — share the code manually.`, variant: 'destructive' });
@@ -211,17 +218,27 @@ function OnboardingContent() {
     setTimeout(() => setCopiedCode(null), 2000);
   };
 
-  const handleResendInvite = async (inviteCode: string, role: string) => {
+  const handleResendInvite = async (inviteCode: string) => {
     setIsSubmitting(true);
     try {
+      const token = await user?.getIdToken();
+      if (!token) {
+        toast({ title: 'Error', description: "You don't have permission to send invites.", variant: 'destructive' });
+        return;
+      }
       const resp = await fetch('/api/send-invite', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: inviteEmail, inviteCode, role }),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ inviteCode }),
       });
-      toast(resp.ok
-        ? { title: 'Sent', description: 'Invite email resent' }
-        : { title: 'Error', description: 'Failed to resend invite', variant: 'destructive' }
-      );
+      if (resp.status === 401 || resp.status === 403) {
+        toast({ title: 'Error', description: "You don't have permission to send invites.", variant: 'destructive' });
+      } else {
+        toast(resp.ok
+          ? { title: 'Sent', description: 'Invite email resent' }
+          : { title: 'Error', description: 'Failed to resend invite', variant: 'destructive' }
+        );
+      }
     } catch {
       toast({ title: 'Error', description: 'Failed to resend invite', variant: 'destructive' });
     } finally { setIsSubmitting(false); }
@@ -314,7 +331,7 @@ function OnboardingContent() {
                   ) : emailStatus?.pendingInvite ? (
                     <div className="flex items-center gap-3">
                       <p className="text-sm text-amber-600">Pending invite exists (code: {emailStatus.pendingInvite.id})</p>
-                      <Button size="sm" variant="ghost" onClick={() => handleResendInvite(emailStatus.pendingInvite.id, emailStatus.pendingInvite.role)}>
+                      <Button size="sm" variant="ghost" onClick={() => handleResendInvite(emailStatus.pendingInvite.id)}>
                         <Mail className="w-4 h-4" /> Resend
                       </Button>
                     </div>
