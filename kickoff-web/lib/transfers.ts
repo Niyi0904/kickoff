@@ -15,10 +15,14 @@
 
 import {
   collection, doc, getDoc, getDocs,
-  query, where, orderBy, serverTimestamp, writeBatch,
-  type FieldValue, type Timestamp,
+  query, where, orderBy, runTransaction, serverTimestamp,
+  Timestamp, type DocumentSnapshot, type FieldValue,
 } from 'firebase/firestore';
 import { db } from './firebase';
+import {
+  buildTransferHistory,
+  resolveTransferLeagueId,
+} from './transferEngine';
 
 // ─────────────────────────────────────────────
 // Types
@@ -50,6 +54,7 @@ export interface Transfer {
   playerId: string;
   fromTeamId: string;
   toTeamId: string;
+  leagueId?: string | null;
   transferDate: FirestoreTime;
   approvedBy: string;
   approvedAt: FirestoreTime;
@@ -72,55 +77,58 @@ export async function transferPlayer(
   approvedByAdminId: string,
   notes?: string,
 ): Promise<string> {
+  if (!playerId || !fromTeamId || !toTeamId) {
+    throw new Error('playerId, fromTeamId and toTeamId are required');
+  }
   if (fromTeamId === toTeamId) {
     throw new Error('Source and destination teams must be different');
   }
 
-  // 1. Fetch current player document
   const playerRef = doc(db, 'players', playerId);
-  const playerSnap = await getDoc(playerRef);
+  const fromTeamRef = doc(db, 'teams', fromTeamId);
+  const toTeamRef = doc(db, 'teams', toTeamId);
+
+  // Read everything the transaction is not allowed to query up front.
+  const [playerSnap, fromTeamSnap, toTeamSnap, roleSnap] = await Promise.all([
+    getDoc(playerRef),
+    getDoc(fromTeamRef),
+    getDoc(toTeamRef),
+    getDoc(doc(db, 'user_roles', approvedByAdminId)),
+  ]);
 
   if (!playerSnap.exists()) {
     throw new Error(`Player ${playerId} not found`);
   }
+  if (!toTeamSnap.exists()) {
+    throw new Error(`Destination team ${toTeamId} not found`);
+  }
+  if (toTeamSnap.data()?.deletedAt != null) {
+    throw new Error('The destination team has been deleted.');
+  }
 
   const player = playerSnap.data();
-  const currentTeamId: string | null = player.team_id ?? player.teamId ?? null;
+  if (player.deletedAt != null) {
+    throw new Error('This player has been deleted and cannot be transferred.');
+  }
 
-  // 2. Validate: player is currently at fromTeamId
+  const currentTeamId = player.team_id ?? player.teamId ?? null;
   if (currentTeamId !== fromTeamId) {
     throw new Error(
       `Player is not at team ${fromTeamId}. Current team: ${currentTeamId ?? 'none'}`,
     );
   }
 
-  // 3. Build the updated team_history — close the open stint, append the new one.
-  const history: TeamHistoryEntry[] = Array.isArray(player.team_history)
-    ? player.team_history.map((e: TeamHistoryEntry) => ({ ...e }))
-    : [];
-
-  if (history.length === 0) {
-    // Legacy player (never migrated) — seed the first stint from their old team.
-    history.push({
-      team_id: fromTeamId,
-      joined_at: player.createdAt ?? serverTimestamp(),
-      left_at: null,
-      order: 0,
-    });
-  }
-
-  const openEntry = history.find((e) => e.left_at === null);
-  if (openEntry) openEntry.left_at = serverTimestamp();
-
-  history.push({
-    team_id: toTeamId,
-    joined_at: serverTimestamp(),
-    left_at: null,
-    order: history.length,
+  const leagueId = resolveTransferLeagueId({
+    playerLeagueId: player.leagueId ?? null,
+    fromTeamLeagueId: fromTeamSnap.exists()
+      ? fromTeamSnap.data()?.leagueId ?? null
+      : null,
+    toTeamLeagueId: toTeamSnap.data()?.leagueId ?? null,
+    actorLeagueId: roleSnap.exists() ? roleSnap.data()?.leagueId ?? null : null,
   });
 
-  // 4. Read active suspensions before writing (batch reads must precede writes).
-  //    Excluding soft-deleted so deleted suspensions aren't resurrected.
+  // Active suspensions carry across teams; stamp the origin for the audit trail.
+  // Exclude soft-deleted so deleted suspensions aren't resurrected.
   const suspensionsSnap = await getDocs(
     query(
       collection(db, 'suspensions'),
@@ -129,48 +137,89 @@ export async function transferPlayer(
     ),
   );
 
-  // 5. Commit everything in one batch
   const transferRef = doc(collection(db, 'transfers'));
-  const batch = writeBatch(db);
+  const suspensionRefs = suspensionsSnap.docs.map((s) => s.ref);
 
-  batch.set(transferRef, {
-    playerId,
-    fromTeamId,
-    toTeamId,
-    transferDate: serverTimestamp(),
-    approvedBy: approvedByAdminId,
-    approvedAt: serverTimestamp(),
-    status: 'approved',
-    notes: notes ?? '',
-  });
+  // Re-read the player inside a transaction so two concurrent transfers cannot
+  // both close the same stint or create contradictory history.
+  await runTransaction(db, async (tx) => {
+    const fresh = await tx.get(playerRef);
 
-  batch.update(playerRef, {
-    team_id: toTeamId,
-    current_team_id: toTeamId,
-    team_history: history,
-  });
-
-  suspensionsSnap.docs.forEach((d) => {
-    const data = d.data();
-    if (!data.original_team_id) {
-      batch.update(d.ref, {
-        original_team_id: fromTeamId,
-        transfer_status: 'carries_over',
-      });
+    // Re-read the suspension docs too so a concurrent delete cannot abort the
+    // transfer with a not-found write.
+    const freshSuspensions: DocumentSnapshot[] = [];
+    for (const ref of suspensionRefs) {
+      freshSuspensions.push(await tx.get(ref));
     }
-  });
 
-  await batch.commit();
+    if (!fresh.exists()) {
+      throw new Error(`Player ${playerId} no longer exists`);
+    }
+
+    const freshData = fresh.data();
+    const freshTeamId = freshData.team_id ?? freshData.teamId ?? null;
+    if (freshTeamId !== fromTeamId) {
+      throw new Error('This player was moved by another action. Refresh and try again.');
+    }
+
+    const now = Timestamp.now();
+    const history = buildTransferHistory({
+      history: freshData.team_history,
+      fromTeamId,
+      toTeamId,
+      now,
+      fallbackJoinedAt: freshData.createdAt,
+    });
+
+    tx.set(transferRef, {
+      playerId,
+      fromTeamId,
+      toTeamId,
+      leagueId,
+      transferDate: serverTimestamp(),
+      approvedBy: approvedByAdminId,
+      approvedAt: serverTimestamp(),
+      status: 'approved',
+      notes: notes ?? '',
+    });
+
+    tx.update(playerRef, {
+      team_id: toTeamId,
+      current_team_id: toTeamId,
+      team_history: history,
+      ...(leagueId ? { leagueId } : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    freshSuspensions.forEach((suspension) => {
+      if (suspension.exists() && !suspension.data()?.original_team_id) {
+        tx.update(suspension.ref, {
+          original_team_id: fromTeamId,
+          transfer_status: 'carries_over',
+        });
+      }
+    });
+  });
 
   return transferRef.id;
 }
 
 // ─────────────────────────────────────────────
 // Read the full transfer audit trail (admin page)
+//
+// Pass a leagueId to scope the trail to one league; omit it for a
+// platform-wide view (or legacy data without league tags).
 // ─────────────────────────────────────────────
-export async function getTransfers(): Promise<Transfer[]> {
+export async function getTransfers(leagueId?: string | null): Promise<Transfer[]> {
+  const transfers = collection(db, 'transfers');
   const snap = await getDocs(
-    query(collection(db, 'transfers'), orderBy('transferDate', 'desc')),
+    leagueId
+      ? query(
+          transfers,
+          where('leagueId', '==', leagueId),
+          orderBy('transferDate', 'desc'),
+        )
+      : query(transfers, orderBy('transferDate', 'desc')),
   );
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Transfer);
 }

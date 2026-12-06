@@ -26,7 +26,7 @@ interface TransferPlayerDialogProps {
     fromTeamId: string;
     toTeamId: string;
     notes?: string;
-  }) => Promise<unknown>;
+  }) => Promise<{ error?: unknown } | void>;
 }
 
 export function TransferPlayerDialog({
@@ -58,12 +58,14 @@ export function TransferPlayerDialog({
   const handleTransfer = async () => {
     setIsLoading(true);
     try {
-      await onTransfer({
+      const result = await onTransfer({
         playerId: player.id,
         fromTeamId: player.teamId,
         toTeamId,
         notes: notes.trim() || undefined,
       });
+      // Keep the dialog open so the error toast is visible and the user can retry.
+      if (result && 'error' in result && result.error) return;
       setShowConfirm(false);
       onOpenChange(false);
     } finally {
@@ -107,6 +109,11 @@ export function TransferPlayerDialog({
                     ))}
                 </SelectContent>
               </Select>
+              {!player.teamId && (
+                <p className="text-xs text-destructive mt-1">
+                  This player has no current team. Assign a team before transferring.
+                </p>
+              )}
             </div>
 
             <div>
@@ -121,7 +128,7 @@ export function TransferPlayerDialog({
 
             <Button
               onClick={() => setShowConfirm(true)}
-              disabled={!toTeamId || isLoading}
+              disabled={!player.teamId || !toTeamId || isLoading}
               className="w-full gap-2"
             >
               <ArrowRightLeft className="w-4 h-4" />

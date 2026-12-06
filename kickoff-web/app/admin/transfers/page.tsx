@@ -29,7 +29,7 @@ function formatTransferDate(ts: FirestoreTime): string {
 }
 
 function TransfersContent() {
-  const { isAdmin } = useAuthContext();
+  const { isAdmin, leagueId } = useAuthContext();
   const { transfers, players, teams } = useDataContext();
 
   if (!isAdmin) {
@@ -45,6 +45,13 @@ function TransfersContent() {
 
   const getPlayer = (id: string) => players.find((p) => p.id === id);
   const getTeamName = (id: string) => teams.find((t) => t.id === id)?.name ?? '—';
+
+  // League managers only see their league; platform-wide admins (no league
+  // context) see everything. Legacy transfers without a leagueId stay visible
+  // so history is never silently hidden.
+  const visibleTransfers = leagueId
+    ? transfers.filter((t) => !t.leagueId || t.leagueId === leagueId)
+    : transfers;
 
   return (
     <div className="space-y-8 pb-20 max-w-5xl">
@@ -64,12 +71,12 @@ function TransfersContent() {
         </div>
         <div className="flex items-center gap-2 px-4 py-2 rounded-xl border bg-primary/10 border-primary/30 text-primary text-sm font-semibold">
           <ArrowRightLeft className="w-4 h-4" />
-          {transfers.length} total
+          {visibleTransfers.length} total
         </div>
       </motion.div>
 
       {/* ── Empty state ─────────────────────────────────────────── */}
-      {transfers.length === 0 && (
+      {visibleTransfers.length === 0 && (
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
@@ -84,7 +91,7 @@ function TransfersContent() {
       )}
 
       {/* ── Table (desktop) ─────────────────────────────────────── */}
-      {transfers.length > 0 && (
+      {visibleTransfers.length > 0 && (
         <div className="hidden md:block bg-card border border-border rounded-2xl overflow-hidden">
           <table className="w-full text-sm">
             <thead>
@@ -98,7 +105,7 @@ function TransfersContent() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {transfers.map((t: Transfer) => {
+              {visibleTransfers.map((t: Transfer) => {
                 const player = getPlayer(t.playerId);
                 const team = teams.find((tm) => tm.id === (player?.teamId));
                 return (
@@ -131,9 +138,9 @@ function TransfersContent() {
       )}
 
       {/* ── Cards (mobile) ──────────────────────────────────────── */}
-      {transfers.length > 0 && (
+      {visibleTransfers.length > 0 && (
         <div className="md:hidden space-y-3">
-          {transfers.map((t: Transfer, i: number) => {
+          {visibleTransfers.map((t: Transfer, i: number) => {
             const player = getPlayer(t.playerId);
             return (
               <motion.div
