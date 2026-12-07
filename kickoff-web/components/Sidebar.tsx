@@ -20,12 +20,14 @@ import {
   Globe2,
   BarChart2,
   Radio,
-  ArrowRightLeft
+  ArrowRightLeft,
+  ClipboardCheck,
 } from "lucide-react";
 import { useMyLinkedPlayer } from '@/app/hooks/usePlayerLinking';
 import { useAppContext } from "@/app/context/AppDataContext";
 import { UserProfileDropdown } from "./UserProfileDropdown";
 import { usePendingLinkRequests } from '@/app/hooks/usePlayerLinking';
+import { usePendingLineups } from "@/app/hooks/useLineupApprovals";
 
 const navItems = [
   { path: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -45,7 +47,8 @@ const adminNavItems = [
   { path: "/admin/settings", label: "Settings", icon: Settings },
   { path: "/admin/suspensions",  label: "Suspensions", icon: ShieldAlert },
   { path: "/admin/transfers",    label: "Transfers",   icon: ArrowRightLeft },
-  { path: "/admin/link-requests", label: "Profile Requests",  icon: UserCheck  }
+  { path: "/admin/link-requests", label: "Profile Requests",  icon: UserCheck  },
+  { path: "/admin/lineup-approvals", label: "Lineup Approvals", icon: ClipboardCheck },
 ];
 
 export default function Sidebar({ children }: { children: React.ReactNode }) {
@@ -54,6 +57,7 @@ export default function Sidebar({ children }: { children: React.ReactNode }) {
   const { signOut, user, isLeagueManager, isTeamManager, isPlayer } = useAppContext();
 
   const { data: pending = [] } = usePendingLinkRequests();
+  const { data: pendingLineups = [], isLoading: lineupsLoading } = usePendingLineups();
 
   const { data: linkedPlayer } = useMyLinkedPlayer();
 
@@ -84,6 +88,13 @@ export default function Sidebar({ children }: { children: React.ReactNode }) {
               >
                 <Icon className="w-4 h-4" />
                 {item.label}
+                {item.path === "/admin/lineup-approvals" &&
+                  !lineupsLoading &&
+                  pendingLineups.length > 0 && (
+                    <span className="ml-auto min-w-5 rounded-full bg-accent/15 px-1.5 py-0.5 text-center text-[10px] font-semibold text-accent">
+                      {pendingLineups.length}
+                    </span>
+                  )}
               </Link>
             );
           })}
@@ -119,6 +130,13 @@ export default function Sidebar({ children }: { children: React.ReactNode }) {
                   >
                     <Icon className="w-4 h-4" />
                     {item.label}
+                    {item.path === "/admin/lineup-approvals" &&
+                      !lineupsLoading &&
+                      pendingLineups.length > 0 && (
+                        <span className="ml-auto min-w-5 rounded-full bg-accent/15 px-1.5 py-0.5 text-center text-[10px] font-semibold text-accent">
+                          {pendingLineups.length}
+                        </span>
+                      )}
                   </Link>
                 );
               })}

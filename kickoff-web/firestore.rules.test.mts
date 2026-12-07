@@ -8,6 +8,7 @@
 // Firestore emulator requires Java 21+ on PATH (or JAVA_HOME set) because
 // firebase-tools 15 rejects older Java runtimes.
 
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import {
@@ -20,8 +21,11 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 
 // Any `demo-*` project id keeps the emulator fully offline.
@@ -51,13 +55,6 @@ async function seed(path: string, data: Record<string, unknown>) {
     await setDoc(doc(ctx.firestore(), path), data);
   });
 }
-
-const LINEUP = {
-  matchId: 'm1',
-  teamId: 'team-a',
-  lineup: ['p1', 'p2'],
-  status: 'draft',
-};
 
 const SUSPENSION = {
   playerId: 'p1',
@@ -99,13 +96,71 @@ beforeEach(async () => {
     await setDoc(doc(db, 'user_roles/team-manager'), {
       role: 'team_manager',
       teamId: 'team-a',
+      leagueId: 'league-1',
     });
     await setDoc(doc(db, 'user_roles/player'), { role: 'player' });
     await setDoc(doc(db, 'user_roles/no-role'), {});
   });
 });
 
-describe('match_lineups: public read, no client writes', () => {
+describe('match_lineups: approval state machine', () => {
+  const TEAM_A = {
+    name: 'Team A',
+    formation: '4-3-3',
+    lineup: ['p1', 'p2'],
+    leagueId: 'league-1',
+  };
+  const TEAM_B = {
+    name: 'Team B',
+    formation: '4-3-3',
+    lineup: ['p3', 'p4'],
+    leagueId: 'league-1',
+  };
+
+  const futureKickoff = () =>
+    Timestamp.fromDate(new Date(Date.now() + 48 * 60 * 60 * 1000));
+  const lockedKickoff = () =>
+    Timestamp.fromDate(new Date(Date.now() + 60 * 60 * 1000));
+
+  const draft = (overrides: Record<string, unknown> = {}) => ({
+    matchId: 'm1',
+    teamId: 'team-a',
+    leagueId: 'league-1',
+    formation: '4-3-3',
+    lineup: ['p1', 'p2'],
+    status: 'draft',
+    baseFormation: '4-3-3',
+    baseLineup: ['p1', 'p2'],
+    createdBy: 'team-manager',
+    createdAt: Timestamp.now(),
+    updatedAt: Timestamp.now(),
+    confirmedBy: null,
+    confirmedAt: null,
+    approvedBy: null,
+    approvedAt: null,
+    rejectedReason: null,
+    ...overrides,
+  });
+
+  async function seedMatch(overrides: Record<string, unknown> = {}) {
+    await seed('teams/team-a', TEAM_A);
+    await seed('teams/team-b', TEAM_B);
+    await seed('matches/m1', {
+      status: 'upcoming',
+      leagueId: 'league-1',
+      homeTeamId: 'team-a',
+      awayTeamId: 'team-b',
+      kickoffAt: futureKickoff(),
+      deletedAt: null,
+      ...overrides,
+    });
+  }
+
+  async function seedDraft(overrides: Record<string, unknown> = {}) {
+    await seedMatch();
+    await seed('match_lineups/m1_team-a', draft(overrides));
+  }
+
   it('allows anonymous reads', async () => {
     await assertSucceeds(getDoc(doc(asAnon(), 'match_lineups/m1_team-a')));
   });
@@ -115,40 +170,271 @@ describe('match_lineups: public read, no client writes', () => {
   });
 
   it('denies anonymous create', async () => {
+    await seedMatch();
     await assertFails(
-      setDoc(doc(asAnon(), 'match_lineups/m1_team-a'), LINEUP),
+      setDoc(doc(asAnon(), 'match_lineups/m1_team-a'), draft()),
     );
   });
 
-  it('denies league manager create (writes must go through /api/lineups/save)', async () => {
-    await assertFails(
-      setDoc(doc(as('league-manager'), 'match_lineups/m1_team-a'), LINEUP),
+  it('allows league manager create', async () => {
+    await seedMatch();
+    await assertSucceeds(
+      setDoc(doc(as('league-manager'), 'match_lineups/m1_team-a'), draft()),
     );
   });
 
-  it('denies admin create', async () => {
-    await assertFails(
-      setDoc(doc(as('admin'), 'match_lineups/m1_team-a'), LINEUP),
+  it('allows legacy admin create', async () => {
+    await seedMatch();
+    await assertSucceeds(
+      setDoc(doc(as('admin'), 'match_lineups/m1_team-a'), draft()),
     );
   });
 
-  it('denies team manager create for their own team', async () => {
-    await assertFails(
-      setDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), LINEUP),
+  it('allows a team manager to create a draft for their own team', async () => {
+    await seedMatch();
+    await assertSucceeds(
+      setDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), draft()),
     );
   });
 
-  it('denies team manager update of an existing lineup', async () => {
-    await seed('match_lineups/m1_team-a', LINEUP);
+  it('denies a team manager create for another team', async () => {
+    await seedMatch();
+    await assertFails(
+      setDoc(
+        doc(as('team-manager'), 'match_lineups/m1_team-b'),
+        draft({ teamId: 'team-b' }),
+      ),
+    );
+  });
+
+  it('denies a team manager create with a mismatched doc id', async () => {
+    await seedMatch();
+    await assertFails(
+      setDoc(doc(as('team-manager'), 'match_lineups/other'), draft()),
+    );
+  });
+
+  it('denies a team manager create for a match their team is not in', async () => {
+    await seed('matches/m2', {
+      status: 'upcoming',
+      leagueId: 'league-1',
+      homeTeamId: 'team-b',
+      awayTeamId: 'team-c',
+      kickoffAt: futureKickoff(),
+      deletedAt: null,
+    });
+    await assertFails(
+      setDoc(
+        doc(as('team-manager'), 'match_lineups/m2_team-a'),
+        draft({ matchId: 'm2' }),
+      ),
+    );
+  });
+
+  it('denies a team manager update for a match their team is not in', async () => {
+    await seed('matches/m2', {
+      status: 'upcoming',
+      leagueId: 'league-1',
+      homeTeamId: 'team-b',
+      awayTeamId: 'team-c',
+      kickoffAt: futureKickoff(),
+      deletedAt: null,
+    });
+    await seed('match_lineups/m2_team-a', draft({ matchId: 'm2' }));
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m2_team-a'), {
+        status: 'draft',
+      }),
+    );
+  });
+
+  it('denies a team manager create that is already pending', async () => {
+    await seedMatch();
+    await assertFails(
+      setDoc(
+        doc(as('team-manager'), 'match_lineups/m1_team-a'),
+        draft({ status: 'pending' }),
+      ),
+    );
+  });
+
+  it('allows draft -> pending when the lineup changed', async () => {
+    await seedDraft();
+    await assertSucceeds(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        status: 'pending',
+        lineup: ['p2', 'p1'],
+        submittedBy: 'team-manager',
+        submittedAt: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('allows draft -> confirmed when the lineup is identical', async () => {
+    await seedDraft();
+    await assertSucceeds(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        status: 'confirmed',
+        submittedBy: 'team-manager',
+        submittedAt: serverTimestamp(),
+        confirmedBy: 'team-manager',
+        confirmedAt: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('denies draft -> confirmed when the lineup changed', async () => {
+    await seedDraft();
     await assertFails(
       updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
-        status: 'final',
+        status: 'confirmed',
+        lineup: ['p2', 'p1'],
+        submittedBy: 'team-manager',
+        submittedAt: serverTimestamp(),
+        confirmedBy: 'team-manager',
+        confirmedAt: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('freezes a pending lineup to the team manager', async () => {
+    await seedDraft({ status: 'pending' });
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        status: 'draft',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        formation: '4-4-2',
+      }),
+    );
+  });
+
+  it('denies team managers setting approvedBy or rejectedReason', async () => {
+    await seedDraft();
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        approvedBy: 'team-manager',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        rejectedReason: 'not allowed',
+      }),
+    );
+  });
+
+  it('denies team manager submit after the lock window', async () => {
+    await seedMatch({ kickoffAt: lockedKickoff() });
+    await seed('match_lineups/m1_team-a', draft());
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        status: 'pending',
+        lineup: ['p2', 'p1'],
+        submittedBy: 'team-manager',
+        submittedAt: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('allows league manager approve after the lock window', async () => {
+    await seedMatch({ kickoffAt: lockedKickoff() });
+    await seed('match_lineups/m1_team-a', draft());
+    await assertSucceeds(
+      updateDoc(doc(as('league-manager'), 'match_lineups/m1_team-a'), {
+        status: 'confirmed',
+        approvedBy: 'league-manager',
+        approvedAt: serverTimestamp(),
+        confirmedBy: 'league-manager',
+        confirmedAt: serverTimestamp(),
+        rejectedReason: null,
+      }),
+    );
+  });
+
+  it('league manager approve confirms the lineup and replaces the team lineup', async () => {
+    await seedMatch();
+    await seed('match_lineups/m1_team-a', draft());
+
+    const db = as('league-manager');
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'match_lineups/m1_team-a'), {
+      status: 'confirmed',
+      approvedBy: 'league-manager',
+      approvedAt: serverTimestamp(),
+      confirmedBy: 'league-manager',
+      confirmedAt: serverTimestamp(),
+      rejectedReason: null,
+    });
+    batch.update(doc(db, 'teams/team-a'), {
+      formation: '4-4-2',
+      lineup: ['p2', 'p1'],
+    });
+    await assertSucceeds(batch.commit());
+
+    const lineupSnap = await getDoc(doc(db, 'match_lineups/m1_team-a'));
+    assert.equal(lineupSnap.data()?.status, 'confirmed');
+    const teamSnap = await getDoc(doc(db, 'teams/team-a'));
+    assert.equal(teamSnap.data()?.formation, '4-4-2');
+    assert.deepEqual(teamSnap.data()?.lineup, ['p2', 'p1']);
+  });
+
+  it('a denied write rolls back the whole approve batch', async () => {
+    await seedMatch();
+    await seed('match_lineups/m1_team-a', draft());
+
+    const db = as('league-manager');
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'match_lineups/m1_team-a'), {
+      status: 'confirmed',
+      approvedBy: 'league-manager',
+      approvedAt: serverTimestamp(),
+      confirmedBy: 'league-manager',
+      confirmedAt: serverTimestamp(),
+      rejectedReason: null,
+    });
+    batch.update(doc(db, 'teams/team-a'), {
+      formation: '4-4-2',
+      lineup: ['p2', 'p1'],
+    });
+    // Catch-all collection: this write is denied, so the batch must not commit.
+    batch.set(doc(db, 'unknown/denied'), { ok: true });
+
+    await assertFails(batch.commit());
+
+    const lineupSnap = await getDoc(doc(db, 'match_lineups/m1_team-a'));
+    assert.equal(lineupSnap.data()?.status, 'draft');
+    const teamSnap = await getDoc(doc(db, 'teams/team-a'));
+    assert.equal(teamSnap.data()?.formation, '4-3-3');
+    assert.deepEqual(teamSnap.data()?.lineup, ['p1', 'p2']);
+  });
+
+  it('allows confirmed -> draft when the team manager edits', async () => {
+    await seedDraft({
+      status: 'confirmed',
+      confirmedBy: 'team-manager',
+      confirmedAt: Timestamp.now(),
+    });
+    await assertSucceeds(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        status: 'draft',
+      }),
+    );
+  });
+
+  it('denies a team manager updating another team lineup', async () => {
+    await seedMatch();
+    await seed('match_lineups/m1_team-b', draft({ teamId: 'team-b' }));
+    await assertFails(
+      updateDoc(doc(as('team-manager'), 'match_lineups/m1_team-b'), {
+        status: 'draft',
       }),
     );
   });
 
   it('denies league manager delete of an existing lineup', async () => {
-    await seed('match_lineups/m1_team-a', LINEUP);
+    await seedDraft();
     await assertFails(
       deleteDoc(doc(as('league-manager'), 'match_lineups/m1_team-a')),
     );

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canEditLineup,
+  lineupActions,
   lineupEditNeedsNote,
   resolveLineupView,
 } from './matchLineupPermissions.ts';
@@ -126,23 +127,47 @@ test('resolveLineupView: another team manager is treated like a fan', () => {
   );
 });
 
-test('resolveLineupView: played matches never show the team-current fallback', () => {
+test('resolveLineupView: played matches show only the frozen snapshot', () => {
   const played = { ...viewBase, matchStatus: 'played' as const };
 
   assert.equal(
-    resolveLineupView({ ...played, role: 'league_manager', matchLineup: { status: 'draft' } }),
-    'match-lineup',
+    resolveLineupView({
+      ...played,
+      role: 'league_manager',
+      matchLineup: { status: 'confirmed' },
+      hasFrozenLineup: true,
+    }),
+    'frozen',
   );
   assert.equal(
-    resolveLineupView({ ...played, role: null, matchLineup: { status: 'confirmed' } }),
-    'match-lineup',
+    resolveLineupView({
+      ...played,
+      role: null,
+      matchLineup: { status: 'confirmed' },
+      hasFrozenLineup: true,
+    }),
+    'frozen',
   );
   assert.equal(
-    resolveLineupView({ ...played, role: null, matchLineup: { status: 'draft' } }),
+    resolveLineupView({
+      ...played,
+      role: null,
+      matchLineup: { status: 'draft' },
+      hasFrozenLineup: true,
+    }),
+    'frozen',
+  );
+  assert.equal(
+    resolveLineupView({
+      ...played,
+      role: 'league_manager',
+      matchLineup: { status: 'confirmed' },
+      hasFrozenLineup: false,
+    }),
     'none',
   );
   assert.equal(
-    resolveLineupView({ ...played, role: 'league_manager', matchLineup: null }),
+    resolveLineupView({ ...played, role: null, matchLineup: null }),
     'none',
   );
 });
@@ -166,4 +191,109 @@ test('resolveLineupView: live matches never show the team-current fallback', () 
     }),
     'none',
   );
+});
+
+const actionBase = {
+  userTeamId: 't1',
+  targetTeamId: 't1',
+};
+
+test('lineupActions: team manager own-team matrix', () => {
+  for (const matchStatus of ['upcoming', 'played'] as const) {
+    for (const locked of [false, true] as const) {
+      for (const status of ['draft', 'pending', 'confirmed', null] as const) {
+        const result = lineupActions({
+          ...actionBase,
+          role: 'team_manager',
+          status,
+          matchStatus,
+          locked,
+          hasLineup: status !== null,
+        });
+        const active = matchStatus !== 'played';
+
+        assert.equal(
+          result.canEdit,
+          active && !locked && status !== 'pending',
+          `canEdit ${matchStatus}/${locked}/${status}`,
+        );
+        assert.equal(
+          result.canSubmit,
+          active && !locked && status === 'draft',
+          `canSubmit ${matchStatus}/${locked}/${status}`,
+        );
+        assert.equal(
+          result.canCopyNote,
+          active && status === 'pending',
+          `canCopyNote ${matchStatus}/${locked}/${status}`,
+        );
+        assert.equal(result.canReview, false);
+        assert.equal(result.canConfirmDraft, false);
+      }
+    }
+  }
+});
+
+test('lineupActions: league managers and admins matrix', () => {
+  for (const role of ['league_manager', 'admin'] as const) {
+    for (const matchStatus of ['upcoming', 'played'] as const) {
+      for (const locked of [false, true] as const) {
+        for (const status of ['draft', 'pending', 'confirmed', null] as const) {
+          const result = lineupActions({
+            ...actionBase,
+            role,
+            status,
+            matchStatus,
+            locked,
+            hasLineup: status !== null,
+          });
+          const active = matchStatus !== 'played';
+
+          assert.equal(result.canEdit, active);
+          assert.equal(result.canSubmit, false);
+          assert.equal(result.canReview, active && status === 'pending');
+          assert.equal(result.canConfirmDraft, active && status === 'draft');
+          assert.equal(result.canCopyNote, false);
+        }
+      }
+    }
+  }
+});
+
+test('lineupActions: other roles and other-team managers see nothing', () => {
+  for (const role of ['player', 'user', null] as const) {
+    for (const status of ['draft', 'pending', 'confirmed', null] as const) {
+      const result = lineupActions({
+        ...actionBase,
+        role,
+        status,
+        matchStatus: 'upcoming',
+        hasLineup: status !== null,
+      });
+
+      assert.deepEqual(result, {
+        canEdit: false,
+        canSubmit: false,
+        canReview: false,
+        canConfirmDraft: false,
+        canCopyNote: false,
+      });
+    }
+  }
+
+  const otherTeam = lineupActions({
+    role: 'team_manager',
+    userTeamId: 't2',
+    targetTeamId: 't1',
+    status: 'pending',
+    matchStatus: 'upcoming',
+    hasLineup: true,
+  });
+  assert.deepEqual(otherTeam, {
+    canEdit: false,
+    canSubmit: false,
+    canReview: false,
+    canConfirmDraft: false,
+    canCopyNote: false,
+  });
 });

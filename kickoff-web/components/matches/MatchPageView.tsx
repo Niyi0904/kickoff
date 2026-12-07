@@ -18,9 +18,10 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatTime12h } from "@/lib/fixtures";
 import { MatchTimeline } from "@/components/matches/MatchTimeline";
+import { MatchFormSection } from "@/components/matches/MatchFormSection";
 import { MatchLineupsSection, type LineupSideData } from "@/components/matches/MatchLineupsSection";
 import type { TimelineEvent, UnmatchedAssist } from "@/lib/matchTimeline";
-import type { MatchLineup } from "@/lib/matchLineups";
+import type { FrozenLineups, MatchLineup } from "@/lib/matchLineups";
 import type { MatchLineupRole } from "@/lib/matchLineupPermissions";
 import type { Match, Player, Team } from "@/app/hooks/useAppData";
 
@@ -33,6 +34,11 @@ export interface MatchLineupsSectionConfig {
   lockedSides: { home: boolean; away: boolean };
   teamCurrentSides: { home: LineupSideData | null; away: LineupSideData | null };
   onEdit: (teamId: string) => void;
+  onSubmit?: (teamId: string) => void | Promise<void>;
+  onReview?: (teamId: string) => void | Promise<void>;
+  onConfirmDraft?: (teamId: string) => void | Promise<void>;
+  onCopyNote?: (teamId: string) => void | Promise<void>;
+  busyTeamId?: string | null;
 }
 
 interface MatchPageViewProps {
@@ -46,6 +52,8 @@ interface MatchPageViewProps {
   unmatchedAssists?: UnmatchedAssist[];
   timelineError?: boolean;
   lineupsSection?: MatchLineupsSectionConfig;
+  frozenLineups?: FrozenLineups | null;
+  leagueMatches?: Match[];
 }
 
 function statusPresentation(status: Match["status"]): { label: string; className: string } {
@@ -90,6 +98,8 @@ export function MatchPageView({
   unmatchedAssists,
   timelineError,
   lineupsSection,
+  frozenLineups,
+  leagueMatches,
 }: MatchPageViewProps) {
   const isPlayed = match.status === "played";
   const status = statusPresentation(match.status);
@@ -103,6 +113,9 @@ export function MatchPageView({
       })
     : null;
   const league = leagueName || match.league;
+  const teamNameById = new Map<string, string>();
+  if (homeTeam?.name) teamNameById.set(homeTeam.id, homeTeam.name);
+  if (awayTeam?.name) teamNameById.set(awayTeam.id, awayTeam.name);
 
   return (
     <div className="mx-auto max-w-3xl min-w-0 space-y-6 px-4 py-6 sm:py-10">
@@ -175,6 +188,16 @@ export function MatchPageView({
         </div>
       </motion.div>
 
+      {leagueMatches && (
+        <MatchFormSection
+          match={match}
+          homeTeam={homeTeam}
+          awayTeam={awayTeam}
+          allMatches={leagueMatches}
+          teamNameById={teamNameById}
+        />
+      )}
+
       {lineupsSection && (
         <MatchLineupsSection
           match={match}
@@ -182,10 +205,22 @@ export function MatchPageView({
           awayTeam={awayTeam}
           players={lineupsSection.players}
           lineups={lineupsSection.lineups}
+          frozenLineups={frozenLineups}
           viewer={lineupsSection.viewer}
           lockedSides={lineupsSection.lockedSides}
           teamCurrentSides={lineupsSection.teamCurrentSides}
+          exportMeta={{
+            fixtureTitle: `${homeTeam?.name ?? "Home"} vs ${awayTeam?.name ?? "Away"}`,
+            kickoffText: [formattedDate, formattedTime].filter(Boolean).join(" • "),
+            matchDayText: `Match Day ${match.matchDay}`,
+            leagueName: league,
+          }}
           onEdit={lineupsSection.onEdit}
+          onSubmit={lineupsSection.onSubmit}
+          onReview={lineupsSection.onReview}
+          onConfirmDraft={lineupsSection.onConfirmDraft}
+          onCopyNote={lineupsSection.onCopyNote}
+          busyTeamId={lineupsSection.busyTeamId}
         />
       )}
 

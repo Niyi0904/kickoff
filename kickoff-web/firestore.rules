@@ -35,6 +35,89 @@ service cloud.firestore {
     }
 
     // ─────────────────────────────────────────────────────────
+    // Match lineup helpers
+    // ─────────────────────────────────────────────────────────
+
+    function getUserLeagueId() {
+      return get(/databases/$(database)/documents/user_roles/$(request.auth.uid)).data.get('leagueId', null);
+    }
+
+    function matchData(matchId) {
+      return get(/databases/$(database)/documents/matches/$(matchId)).data;
+    }
+
+    function isUpcomingMatch(matchId) {
+      return matchData(matchId).get('status', '') != 'played'
+        && matchData(matchId).get('deletedAt', null) == null;
+    }
+
+    // The 24-hour lineup lock: team managers may only write before this instant.
+    function isBeforeLineupLock(matchId) {
+      return request.time < matchData(matchId).get('kickoffAt', null) - duration.value(24, 'h');
+    }
+
+    function isSameLeague(data) {
+      return data.get('leagueId', null) != null
+        && data.get('leagueId', null) == getUserLeagueId()
+        && data.get('leagueId', null) == matchData(data.get('matchId', '')).get('leagueId', null);
+    }
+
+    function teamInMatch(data) {
+      let matchDoc = matchData(data.get('matchId', ''));
+      return data.get('teamId', '') == matchDoc.get('homeTeamId', '')
+        || data.get('teamId', '') == matchDoc.get('awayTeamId', '');
+    }
+
+    function lineupMatchesTeam(data) {
+      let team = get(/databases/$(database)/documents/teams/$(data.get('teamId', ''))).data;
+      return team.get('formation', null) == data.get('formation', null)
+        && team.get('lineup', null) == data.get('lineup', null);
+    }
+
+    // Team managers may stamp submission/confirmation fields only with their
+    // own uid and request.time (create).
+    function teamManagerSubmissionFields(data) {
+      return (!('submittedBy' in data) || data.get('submittedBy', null) == request.auth.uid)
+        && (!('submittedAt' in data) || data.get('submittedAt', null) == request.time)
+        && (!('confirmedBy' in data) || data.get('confirmedBy', null) == null || data.get('confirmedBy', null) == request.auth.uid)
+        && (!('confirmedAt' in data) || data.get('confirmedAt', null) == null || data.get('confirmedAt', null) == request.time);
+    }
+
+    // Same as above, but existing values may also remain unchanged (update).
+    function teamManagerSubmissionFieldsUnchanged(data, existing) {
+      return (!('submittedBy' in data) || data.get('submittedBy', null) == existing.get('submittedBy', null) || data.get('submittedBy', null) == request.auth.uid)
+        && (!('submittedAt' in data) || data.get('submittedAt', null) == existing.get('submittedAt', null) || data.get('submittedAt', null) == request.time)
+        && (!('confirmedBy' in data) || data.get('confirmedBy', null) == existing.get('confirmedBy', null) || data.get('confirmedBy', null) == request.auth.uid)
+        && (!('confirmedAt' in data) || data.get('confirmedAt', null) == existing.get('confirmedAt', null) || data.get('confirmedAt', null) == request.time);
+    }
+
+    function managerReviewFieldsAbsent(data) {
+      return (!('approvedBy' in data) || data.get('approvedBy', null) == null)
+        && (!('approvedAt' in data) || data.get('approvedAt', null) == null)
+        && (!('rejectedBy' in data) || data.get('rejectedBy', null) == null)
+        && (!('rejectedAt' in data) || data.get('rejectedAt', null) == null)
+        && (!('rejectedReason' in data) || data.get('rejectedReason', null) == null);
+    }
+
+    function managerReviewFieldsUnchanged(data, existing) {
+      return data.get('approvedBy', null) == existing.get('approvedBy', null)
+        && data.get('approvedAt', null) == existing.get('approvedAt', null)
+        && data.get('rejectedBy', null) == existing.get('rejectedBy', null)
+        && data.get('rejectedAt', null) == existing.get('rejectedAt', null)
+        && data.get('rejectedReason', null) == existing.get('rejectedReason', null);
+    }
+
+    function lineupImmutableFieldsUnchanged(data, existing) {
+      return data.get('matchId', null) == existing.get('matchId', null)
+        && data.get('teamId', null) == existing.get('teamId', null)
+        && data.get('leagueId', null) == existing.get('leagueId', null)
+        && data.get('createdBy', null) == existing.get('createdBy', null)
+        && data.get('createdAt', null) == existing.get('createdAt', null)
+        && data.get('baseFormation', null) == existing.get('baseFormation', null)
+        && data.get('baseLineup', null) == existing.get('baseLineup', null);
+    }
+
+    // ─────────────────────────────────────────────────────────
     // League Data Collections
     // ─────────────────────────────────────────────────────────
 
@@ -111,17 +194,58 @@ service cloud.firestore {
     // ─────────────────────────────────────────────────────────
     // Match Lineups (per-match lineups)
     //
-    // Reads are public, but ALL writes go through the server route
-    // `/api/lineups/save` (Admin SDK). That route is the single
-    // authoritative enforcement point: it verifies the caller's role,
-    // the lock window, the roster, and derived suspensions before
-    // writing. Denying direct client writes closes the SDK/console
-    // bypass that client-side checks could never prevent.
+    // Public reads. League managers may create/update any lineup
+    // (approve/reject). Team managers may write their own team's lineup for
+    // an upcoming, unlocked match in their league, following the
+    // draft -> pending/confirmed and confirmed -> draft transitions.
     // ─────────────────────────────────────────────────────────
 
     match /match_lineups/{lineupId} {
-      allow read:  if true;
-      allow write: if false;
+      allow read: if true;
+
+      // League-manager approve/reject writes.
+      allow create, update: if isLeagueManager();
+
+      // Team manager creates a draft for their own team.
+      allow create: if isTeamManagerOf(request.resource.data.get('teamId', ''))
+        && lineupId == request.resource.data.get('matchId', '') + '_' + request.resource.data.get('teamId', '')
+        && isSameLeague(request.resource.data)
+        && teamInMatch(request.resource.data)
+        && isUpcomingMatch(request.resource.data.get('matchId', ''))
+        && isBeforeLineupLock(request.resource.data.get('matchId', ''))
+        && request.resource.data.get('status', '') == 'draft'
+        && request.resource.data.get('createdBy', null) == request.auth.uid
+        && teamManagerSubmissionFields(request.resource.data)
+        && managerReviewFieldsAbsent(request.resource.data);
+
+      // Team manager updates:
+      //   draft -> draft (save)
+      //   draft -> pending (changed lineup submitted for approval)
+      //   draft -> confirmed (identical lineup confirmed immediately)
+      //   confirmed -> draft (team manager edits again before the lock)
+      // A pending lineup is frozen to the team manager.
+      allow update: if isTeamManagerOf(resource.data.get('teamId', ''))
+        && lineupId == resource.data.get('matchId', '') + '_' + resource.data.get('teamId', '')
+        && isSameLeague(request.resource.data)
+        && teamInMatch(request.resource.data)
+        && isUpcomingMatch(resource.data.get('matchId', ''))
+        && isBeforeLineupLock(resource.data.get('matchId', ''))
+        && resource.data.get('status', '') != 'pending'
+        && lineupImmutableFieldsUnchanged(request.resource.data, resource.data)
+        && teamManagerSubmissionFieldsUnchanged(request.resource.data, resource.data)
+        && managerReviewFieldsUnchanged(request.resource.data, resource.data)
+        && (
+          request.resource.data.get('status', '') == 'draft'
+          || (
+            request.resource.data.get('status', '') == 'pending'
+            && resource.data.get('status', '') == 'draft'
+          )
+          || (
+            request.resource.data.get('status', '') == 'confirmed'
+            && resource.data.get('status', '') == 'draft'
+            && lineupMatchesTeam(request.resource.data)
+          )
+        );
     }
 
     // ─────────────────────────────────────────────────────────

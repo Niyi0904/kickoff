@@ -42,6 +42,7 @@ interface PublicMatchDetail {
   timelineError: boolean;
   lineups: { home: MatchLineup | null; away: MatchLineup | null };
   lineupPlayers: Player[];
+  leagueMatches?: Match[];
 }
 
 function mapTeam(snap: DocumentSnapshot<DocumentData> | null): Team | null {
@@ -197,6 +198,18 @@ async function fetchMatchTimeline(
   });
 }
 
+async function fetchLeaguePlayedMatches(leagueId: string): Promise<Match[]> {
+  const snap = await getDocs(
+    query(collection(db, "matches"), where("leagueId", "==", leagueId)),
+  );
+  return snap.docs
+    .filter((document) => {
+      const data = document.data();
+      return !data.deletedAt && data.status === "played";
+    })
+    .map((document) => ({ id: document.id, ...document.data() } as Match));
+}
+
 async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetail> {
   const [matchSnap, settingsSnap] = await Promise.all([
     getDoc(doc(db, "matches", matchId)),
@@ -226,16 +239,21 @@ async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetai
 
   const match = { id: matchSnap.id, ...matchSnap.data() } as Match;
 
-  const [homeSnap, awaySnap] = await Promise.all([
-    match.homeTeamId ? getDoc(doc(db, "teams", match.homeTeamId)) : Promise.resolve(null),
-    match.awayTeamId ? getDoc(doc(db, "teams", match.awayTeamId)) : Promise.resolve(null),
-  ]);
-
   // Resolve the leagueId from the match itself. Matches without one fall back
   // to a matchId-only query (the rest of this file scopes no further, and
   // legacy records before leagueId backfills carry no leagueId).
   const resolvedLeagueId =
     typeof match.leagueId === "string" && match.leagueId ? match.leagueId : null;
+
+  const leagueMatchesPromise = resolvedLeagueId
+    ? fetchLeaguePlayedMatches(resolvedLeagueId).catch(() => undefined)
+    : Promise.resolve(undefined);
+
+  const [homeSnap, awaySnap, leagueMatches] = await Promise.all([
+    match.homeTeamId ? getDoc(doc(db, "teams", match.homeTeamId)) : Promise.resolve(null),
+    match.awayTeamId ? getDoc(doc(db, "teams", match.awayTeamId)) : Promise.resolve(null),
+    leagueMatchesPromise,
+  ]);
 
   let timelineEvents: TimelineEvent[] = [];
   let unmatchedAssists: UnmatchedAssist[] = [];
@@ -257,13 +275,17 @@ async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetai
     }
   }
 
-  // Confirmed lineups only. Any failure here must not break the page.
-  try {
-    lineups = await fetchConfirmedLineups(match, resolvedLeagueId);
-    lineupPlayers = await fetchLineupPlayers(lineups);
-  } catch {
-    lineups = { home: null, away: null };
-    lineupPlayers = [];
+  // Played matches render the frozen snapshot stored on the match itself.
+  // Do not query match_lineups for them.
+  if (match.status !== "played") {
+    // Confirmed lineups only. Any failure here must not break the page.
+    try {
+      lineups = await fetchConfirmedLineups(match, resolvedLeagueId);
+      lineupPlayers = await fetchLineupPlayers(lineups);
+    } catch {
+      lineups = { home: null, away: null };
+      lineupPlayers = [];
+    }
   }
 
   return {
@@ -277,6 +299,7 @@ async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetai
     timelineError,
     lineups,
     lineupPlayers,
+    leagueMatches,
   };
 }
 
@@ -313,6 +336,8 @@ export default function PublicMatchDetailPage({
       timelineEvents={data.timelineEvents}
       unmatchedAssists={data.unmatchedAssists}
       timelineError={data.timelineError}
+      frozenLineups={data.match.frozenLineups}
+      leagueMatches={data.leagueMatches}
       lineupsSection={{
         lineups: data.lineups,
         players: data.lineupPlayers,

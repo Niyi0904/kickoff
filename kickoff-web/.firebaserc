@@ -1,5 +1,8 @@
 {
   "projects": {
-    "default": "team-management-7d995"
-  }
+    "default": "team-management-7d995",
+    "staging": "kickoff-staging-d2b19"
+  },
+  "targets": {},
+  "etags": {}
 }

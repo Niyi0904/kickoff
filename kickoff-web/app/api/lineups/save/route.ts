@@ -17,6 +17,7 @@ import { getAdminDb } from '@/lib/firebaseAdmin';
 import { getBlockingSuspensions } from '@/lib/suspensionServer';
 import { isLineupLocked, resolveKickoffAt } from '@/lib/kickoff';
 import {
+  canTeamManagerSaveOverStatus,
   matchLineupId,
   seedLineupFromTeam,
   validateLineup,
@@ -90,6 +91,10 @@ export async function POST(req: Request) {
       db.doc('settings/league').get(),
     ]);
 
+    const existingStatus = existingSnap.exists
+      ? ((existingSnap.data()?.status as LineupStatus | undefined) ?? null)
+      : null;
+
     if (!matchSnap.exists) throw new ApiError(404, 'Match not found.');
     const match = matchSnap.data()!;
     if (match.deletedAt != null) throw new ApiError(404, 'Match not found.');
@@ -124,8 +129,8 @@ export async function POST(req: Request) {
       if (locked) {
         throw new ApiError(403, 'Lineups are locked: the deadline has passed.');
       }
-      if (existingSnap.exists && existingSnap.data()?.status !== 'draft') {
-        throw new ApiError(403, 'Only draft lineups can be edited.');
+      if (!canTeamManagerSaveOverStatus(existingStatus)) {
+        throw new ApiError(403, 'Only draft or confirmed lineups can be edited.');
       }
     } else if (locked && lateNote.length < MIN_LATE_EDIT_NOTE) {
       throw new ApiError(
@@ -138,6 +143,21 @@ export async function POST(req: Request) {
       manager && body.status && ALLOWED_STATUS.includes(body.status)
         ? body.status
         : 'draft';
+
+    const reopened = existingSnap.exists && existingStatus !== 'draft' && status === 'draft';
+    const clearedReviewFields: Partial<MatchLineup> = reopened
+      ? {
+          submittedBy: null,
+          submittedAt: null,
+          approvedBy: null,
+          approvedAt: null,
+          confirmedBy: null,
+          confirmedAt: null,
+          rejectedBy: null,
+          rejectedAt: null,
+          rejectedReason: null,
+        }
+      : {};
 
     // ── Roster validation ───────────────────────────────────────────────
     const teamDoc = teamSnap.data()!;
@@ -191,6 +211,7 @@ export async function POST(req: Request) {
         formation: body.formation,
         lineup: body.lineup,
         status,
+        ...clearedReviewFields,
         updatedAt: now,
         ...lateFields,
       };

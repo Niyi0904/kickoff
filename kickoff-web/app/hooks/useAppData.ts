@@ -17,8 +17,10 @@ import {
   serverTimestamp,
   getDoc,
   runTransaction,
+  deleteField,
   Timestamp,
 } from "firebase/firestore";
+import type { DocumentSnapshot } from "firebase/firestore";
 import { useToast } from "@/app/hooks/use-toast";
 import { combineKickoff } from "@/lib/kickoff";
 import { getAuth } from "firebase/auth";
@@ -29,6 +31,14 @@ import {
   type TeamHistoryEntry,
 } from "@/lib/transfers";
 import { queueSuspensionReconcile } from "@/lib/suspensionClient";
+import {
+  buildFrozenTeamLineup,
+  matchLineupId,
+  shouldFreeze,
+  type FrozenLineupPlayer,
+  type FrozenLineups,
+  type LineupStatus,
+} from "@/lib/matchLineups";
 
 /**
  * Fire-and-forget: ask the server to recompute derived suspensions after cards,
@@ -46,6 +56,96 @@ async function requestSuspensionReconcile(
   } catch (error) {
     console.warn("Suspension reconcile request failed:", error);
   }
+}
+
+function stringArrayOrNull(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.map((entry) => (typeof entry === "string" ? entry : ""));
+}
+
+function frozenMatchLineupFromSnapshot(snapshot: DocumentSnapshot): {
+  formation: string | null;
+  lineup: string[] | null;
+  status: LineupStatus;
+} | null {
+  if (!snapshot.exists()) return null;
+  const data = snapshot.data();
+  const status: LineupStatus =
+    data.status === "confirmed" || data.status === "pending"
+      ? data.status
+      : "draft";
+  return {
+    formation: typeof data.formation === "string" ? data.formation : null,
+    lineup: stringArrayOrNull(data.lineup),
+    status,
+  };
+}
+
+function frozenTeamFromSnapshot(snapshot: DocumentSnapshot, teamId: string) {
+  if (!snapshot.exists()) {
+    throw new Error(`Team ${teamId} was not found while freezing the lineup.`);
+  }
+  const data = snapshot.data();
+  return {
+    id: teamId,
+    formation: typeof data.formation === "string" ? data.formation : null,
+    lineup: stringArrayOrNull(data.lineup),
+  };
+}
+
+/**
+ * Read the players selected by a frozen lineup before the write transaction.
+ * Firebase transactions require reads before writes, so this data is
+ * prefetched and then passed into the transaction as a plain map.
+ */
+async function fetchFrozenLineupPlayers(
+  teamIds: string[],
+  leagueId: string | null | undefined,
+): Promise<Map<string, FrozenLineupPlayer>> {
+  const uniqueTeamIds = [...new Set(teamIds.filter(Boolean))];
+  const snapshots = await Promise.all(
+    uniqueTeamIds.flatMap((teamId) =>
+      (["teamId", "team_id"] as const).map((field) =>
+        getDocs(query(collection(db, "players"), where(field, "==", teamId))),
+      ),
+    ),
+  );
+
+  const players = new Map<string, FrozenLineupPlayer>();
+  for (const snapshot of snapshots) {
+    for (const playerDoc of snapshot.docs) {
+      const data = playerDoc.data();
+      if (data.deletedAt != null) continue;
+      if (
+        leagueId &&
+        typeof data.leagueId === "string" &&
+        data.leagueId &&
+        data.leagueId !== leagueId
+      ) {
+        continue;
+      }
+
+      const name =
+        typeof data.name === "string" && data.name.trim()
+          ? data.name
+          : "Unknown player";
+      const player: FrozenLineupPlayer = { name };
+      if (
+        typeof data.number === "number" ||
+        typeof data.number === "string"
+      ) {
+        player.number = data.number;
+      }
+      if (
+        typeof data.position === "string" &&
+        data.position.trim()
+      ) {
+        player.position = data.position;
+      }
+      players.set(playerDoc.id, player);
+    }
+  }
+  return players;
 }
 
 // ─────────────────────────────────────────────
@@ -122,6 +222,8 @@ export interface Match {
   kickoffAt?: Timestamp | null;
   report?: string;
   keyMoments?: string;
+  /** Lineup snapshots captured on the first transition to played. */
+  frozenLineups?: FrozenLineups | null;
   // Live match fields
   matchTimer?: number;
   stoppageTime?: number;
@@ -631,7 +733,111 @@ export function useAppData() {
         dbUpdates.kickoffAt =
           updates.kickoffAt ?? timestampFromSchedule(scheduledDate, time);
       }
-      await updateDoc(doc(db, "matches", matchId), dbUpdates);
+
+      let prefetchedPlayers: Map<string, FrozenLineupPlayer> | null = null;
+      if (updates.status === "played") {
+        const currentSnapshot = await getDoc(doc(db, "matches", matchId));
+        if (!currentSnapshot.exists()) {
+          throw new Error("Match not found.");
+        }
+        const current = currentSnapshot.data();
+        const preparingFirstFreeze =
+          current.status !== "played" && current.frozenLineups == null;
+        if (preparingFirstFreeze) {
+          const homeTeamId =
+            typeof current.homeTeamId === "string" ? current.homeTeamId : "";
+          const awayTeamId =
+            typeof current.awayTeamId === "string" ? current.awayTeamId : "";
+          const leagueId =
+            typeof current.leagueId === "string" && current.leagueId
+              ? current.leagueId
+              : updates.leagueId;
+          prefetchedPlayers = await fetchFrozenLineupPlayers(
+            [homeTeamId, awayTeamId],
+            leagueId,
+          );
+        }
+      }
+
+      await runTransaction(db, async (transaction) => {
+        const matchRef = doc(db, "matches", matchId);
+        const matchSnapshot = await transaction.get(matchRef);
+        if (!matchSnapshot.exists()) {
+          throw new Error("Match not found.");
+        }
+        const current = matchSnapshot.data();
+        const previousStatus =
+          typeof current.status === "string" ? current.status : null;
+        const nextStatus = updates.status ?? previousStatus;
+        const alreadyFrozen = current.frozenLineups != null;
+        const decision = shouldFreeze({
+          previousStatus,
+          nextStatus,
+          alreadyFrozen,
+        });
+        const transactionUpdates: Record<string, unknown> = { ...dbUpdates };
+
+        if (decision === "clear") {
+          transactionUpdates.frozenLineups = deleteField();
+        } else if (decision === "freeze") {
+          if (!prefetchedPlayers) {
+            throw new Error("Frozen lineup data was not prepared.");
+          }
+
+          const homeTeamId =
+            typeof current.homeTeamId === "string" ? current.homeTeamId : "";
+          const awayTeamId =
+            typeof current.awayTeamId === "string" ? current.awayTeamId : "";
+          if (!homeTeamId || !awayTeamId) {
+            throw new Error("Cannot freeze a lineup without both teams.");
+          }
+
+          const homeTeamRef = doc(db, "teams", homeTeamId);
+          const awayTeamRef = doc(db, "teams", awayTeamId);
+          const homeLineupRef = doc(
+            db,
+            "match_lineups",
+            matchLineupId(matchId, homeTeamId),
+          );
+          const awayLineupRef = doc(
+            db,
+            "match_lineups",
+            matchLineupId(matchId, awayTeamId),
+          );
+
+          const [
+            homeTeamSnapshot,
+            awayTeamSnapshot,
+            homeLineupSnapshot,
+            awayLineupSnapshot,
+          ] = await Promise.all([
+            transaction.get(homeTeamRef),
+            transaction.get(awayTeamRef),
+            transaction.get(homeLineupRef),
+            transaction.get(awayLineupRef),
+          ]);
+
+          const frozenAt = new Date().toISOString();
+          const frozenLineups: FrozenLineups = {
+            home: buildFrozenTeamLineup({
+              team: frozenTeamFromSnapshot(homeTeamSnapshot, homeTeamId),
+              matchLineup: frozenMatchLineupFromSnapshot(homeLineupSnapshot),
+              playersById: prefetchedPlayers,
+              frozenAt,
+            }),
+            away: buildFrozenTeamLineup({
+              team: frozenTeamFromSnapshot(awayTeamSnapshot, awayTeamId),
+              matchLineup: frozenMatchLineupFromSnapshot(awayLineupSnapshot),
+              playersById: prefetchedPlayers,
+              frozenAt,
+            }),
+          };
+          transactionUpdates.frozenLineups = frozenLineups;
+        }
+
+        transaction.update(matchRef, transactionUpdates);
+      });
+
       invalidate("matches");
       if (
         updates.status !== undefined ||

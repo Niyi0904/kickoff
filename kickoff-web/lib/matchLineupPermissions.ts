@@ -73,7 +73,58 @@ export function lineupEditNeedsNote({
   return locked && isLeagueManagerRole(role);
 }
 
-export type LineupView = "match-lineup" | "team-current" | "none";
+export interface LineupActionsInput {
+  role: MatchLineupRole;
+  userTeamId?: string | null;
+  targetTeamId: string;
+  status: LineupStatus | null;
+  matchStatus: MatchLineupStatus;
+  locked?: boolean;
+  hasLineup: boolean;
+}
+
+export interface LineupActions {
+  canEdit: boolean;
+  canSubmit: boolean;
+  canReview: boolean;
+  canConfirmDraft: boolean;
+  canCopyNote: boolean;
+}
+
+/**
+ * UI actions for one match-lineup card. This only decides which controls are
+ * visible; Firestore rules and the mutation hooks are the real enforcement.
+ */
+export function lineupActions({
+  role,
+  userTeamId,
+  targetTeamId,
+  status,
+  matchStatus,
+  locked = false,
+  hasLineup,
+}: LineupActionsInput): LineupActions {
+  const active = matchStatus !== "played";
+  const manager = isLeagueManagerRole(role);
+  const ownTeamManager = isOwnTeamManager(role, userTeamId, targetTeamId);
+
+  return {
+    canEdit:
+      active &&
+      (manager || (ownTeamManager && !locked && status !== "pending")),
+    canSubmit:
+      active &&
+      ownTeamManager &&
+      !locked &&
+      status === "draft" &&
+      hasLineup,
+    canReview: active && manager && status === "pending" && hasLineup,
+    canConfirmDraft: active && manager && status === "draft" && hasLineup,
+    canCopyNote: active && ownTeamManager && status === "pending" && hasLineup,
+  };
+}
+
+export type LineupView = "match-lineup" | "team-current" | "frozen" | "none";
 
 export interface ResolveLineupViewInput {
   role: MatchLineupRole;
@@ -82,6 +133,7 @@ export interface ResolveLineupViewInput {
   matchStatus: MatchLineupStatus;
   matchLineup: { status: LineupStatus } | null;
   hasTeamCurrentLineup: boolean;
+  hasFrozenLineup?: boolean;
 }
 
 /**
@@ -91,7 +143,7 @@ export interface ResolveLineupViewInput {
  *   match lineup; otherwise the team's current lineup on upcoming matches.
  * - Everyone else only sees a match lineup once it is confirmed; before
  *   that they see the team's current lineup on upcoming matches.
- * - Played matches never fall back to the team's current lineup.
+ * - Played matches show only the frozen snapshot, or nothing if it is missing.
  */
 export function resolveLineupView({
   role,
@@ -100,17 +152,18 @@ export function resolveLineupView({
   matchStatus,
   matchLineup,
   hasTeamCurrentLineup,
+  hasFrozenLineup = false,
 }: ResolveLineupViewInput): LineupView {
+  if (matchStatus === "played") {
+    return hasFrozenLineup ? "frozen" : "none";
+  }
+
   const privileged =
     isLeagueManagerRole(role) ||
     isOwnTeamManager(role, userTeamId, targetTeamId);
 
   const matchLineupVisible =
     !!matchLineup && (privileged || matchLineup.status === "confirmed");
-
-  if (matchStatus === "played") {
-    return matchLineupVisible ? "match-lineup" : "none";
-  }
 
   if (matchLineupVisible) return "match-lineup";
 
