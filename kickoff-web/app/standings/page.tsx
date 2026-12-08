@@ -9,7 +9,7 @@ import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { Button } from "@/components/ui/button";
 import { StandingsTable } from "@/components/standings/StandingsTable";
 import { useMemo, useRef, useState } from "react";
-import { domToPng } from 'modern-screenshot';
+import { exportNodeToPngDataUrl } from "@/lib/client/exportImage";
 import { cn } from "@/lib/utils";
 import {
   sanitizeZoneCount,
@@ -216,7 +216,7 @@ function StandingsContent() {
     });
 
     try {
-      const dataUrl = await domToPng(exportRef.current, {
+      const dataUrl = await exportNodeToPngDataUrl(exportRef.current, {
         scale: 2,
         backgroundColor: appBg,
       });

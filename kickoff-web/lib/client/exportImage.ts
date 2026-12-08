@@ -10,6 +10,66 @@ export interface ExportNodeOptions {
   scale?: number;
 }
 
+const KICKOFF_WATERMARK_TEXT = "KICKOFF";
+
+async function addKickoffWatermark(blob: Blob): Promise<Blob> {
+  const objectUrl = URL.createObjectURL(blob);
+
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error("Couldn't load exported image."));
+      element.src = objectUrl;
+    });
+
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext("2d");
+    if (!context) return blob;
+
+    context.drawImage(image, 0, 0);
+
+    const fontSize = Math.max(18, Math.round(canvas.width * 0.018));
+    const paddingX = Math.max(14, Math.round(canvas.width * 0.012));
+    const paddingY = Math.max(8, Math.round(fontSize * 0.36));
+    context.font = `900 ${fontSize}px Arial, sans-serif`;
+    context.textBaseline = "middle";
+    const textWidth = context.measureText(KICKOFF_WATERMARK_TEXT).width;
+    const pillWidth = textWidth + paddingX * 2;
+    const pillHeight = fontSize + paddingY * 2;
+    const margin = Math.max(12, Math.round(canvas.width * 0.012));
+    const pillX = canvas.width - pillWidth - margin;
+    const pillY = canvas.height - pillHeight - margin;
+
+    context.fillStyle = "rgba(6, 12, 10, 0.78)";
+    context.beginPath();
+    context.roundRect(pillX, pillY, pillWidth, pillHeight, pillHeight / 2);
+    context.fill();
+
+    context.fillStyle = "#38b86a";
+    context.fillText(
+      KICKOFF_WATERMARK_TEXT,
+      pillX + paddingX,
+      pillY + pillHeight / 2,
+    );
+
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (watermarked) =>
+          watermarked
+            ? resolve(watermarked)
+            : reject(new Error("Couldn't add the Kickoff watermark.")),
+        "image/png",
+        1,
+      );
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 function waitForImages(root: HTMLElement): Promise<void> {
   const images = Array.from(root.querySelectorAll("img"));
   return Promise.all(
@@ -72,14 +132,34 @@ export async function exportNodeToBlob(
   await waitForImages(node);
 
   try {
-    return await capture(node, scale, backgroundColor);
+    return await addKickoffWatermark(
+      await capture(node, scale, backgroundColor),
+    );
   } catch {
     try {
-      return await capture(node, 1, backgroundColor);
+      return await addKickoffWatermark(
+        await capture(node, 1, backgroundColor),
+      );
     } catch {
       throw new Error("Couldn't create the image. Please try again.");
     }
   }
+}
+
+export async function exportNodeToPngDataUrl(
+  node: HTMLElement,
+  options?: ExportNodeOptions,
+): Promise<string> {
+  const blob = await exportNodeToBlob(node, options);
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      typeof reader.result === "string"
+        ? resolve(reader.result)
+        : reject(new Error("Couldn't encode the exported image."));
+    reader.onerror = () => reject(new Error("Couldn't encode the exported image."));
+    reader.readAsDataURL(blob);
+  });
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {

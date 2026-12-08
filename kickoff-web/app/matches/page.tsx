@@ -27,7 +27,7 @@ import {
   AccordionTrigger,
 } from "@/components/ui/accordion"
 import { useRef } from "react";
-import { domToPng } from 'modern-screenshot';
+import { exportNodeToPngDataUrl } from "@/lib/client/exportImage";
 import { Download } from "lucide-react";
 import { FixtureLoadingOverlay } from "@/components/FixtureLoadingOverlay";
 import { DeleteLoadingOverlay } from "@/components/DeleteLoadingOverlay";
@@ -139,10 +139,9 @@ function MatchRecordsContent() {
     if (!element) return;
 
     try {
-      const dataUrl = await domToPng(element, {
+      const dataUrl = await exportNodeToPngDataUrl(element, {
         scale: 3, // High quality for sharing
         backgroundColor: appBg, // Ensures no transparency issues on WhatsApp/Discord
-        quality: 1,
       });
 
       const link = document.createElement('a');
@@ -158,7 +157,7 @@ function MatchRecordsContent() {
     if (!exportRef.current) return;
 
     try {
-      const dataUrl = await domToPng(exportRef.current, {
+      const dataUrl = await exportNodeToPngDataUrl(exportRef.current, {
         scale: 2,
         backgroundColor: appBg,
       });
