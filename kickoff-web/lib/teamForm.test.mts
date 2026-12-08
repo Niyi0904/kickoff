@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import {
   compareChronological,
   formSummary,
+  getAllHeadToHead,
   getHeadToHead,
+  getOpponentRecords,
   getTeamForm,
+  isCountablePlayed,
   isBefore,
   toMatchLite,
   type MatchLite,
@@ -398,4 +401,243 @@ test("toMatchLite prefers kickoffAt over the legacy date", () => {
 
   assert.equal(lite.kickoffMs, kickoff.getTime());
   assert.equal(lite.deleted, false);
+});
+
+test("isCountablePlayed matches the existing eligibility rules", () => {
+  assert.equal(isCountablePlayed(makeMatch({ id: "valid" })), true);
+  assert.equal(isCountablePlayed(makeMatch({ id: "deleted", deleted: true })), false);
+  assert.equal(isCountablePlayed(makeMatch({ id: "upcoming", status: "upcoming" })), false);
+  assert.equal(isCountablePlayed(makeMatch({ id: "unscored", homeScore: null })), false);
+});
+
+test("getAllHeadToHead includes meetings beyond a current match cutoff", () => {
+  const allMatches = [
+    makeMatch({ id: "before", kickoffMs: JAN_1 + 1_000 }),
+    makeMatch({ id: "current", kickoffMs: JAN_1 + 2_000, status: "played" }),
+    makeMatch({ id: "after", kickoffMs: JAN_1 + 3_000 }),
+  ];
+  const current = currentMatch({ id: "current", kickoffMs: JAN_1 + 2_000 });
+
+  assert.equal(
+    getHeadToHead({
+      teamAId: "A",
+      teamBId: "B",
+      currentMatch: current,
+      allMatches,
+    }).played,
+    1,
+  );
+  const all = getAllHeadToHead({ teamAId: "A", teamBId: "B", allMatches });
+  assert.equal(all.played, 3);
+  assert.deepEqual(
+    all.meetings.map((meeting) => meeting.matchId),
+    ["after", "current", "before"],
+  );
+});
+
+test("getAllHeadToHead totals and meetings use team A's viewpoint across hosts", () => {
+  const all = getAllHeadToHead({
+    teamAId: "A",
+    teamBId: "B",
+    allMatches: [
+      makeMatch({
+        id: "a-home-win",
+        homeTeamId: "A",
+        awayTeamId: "B",
+        homeScore: 4,
+        awayScore: 1,
+        kickoffMs: JAN_1 + 1_000,
+      }),
+      makeMatch({
+        id: "b-home-win",
+        homeTeamId: "B",
+        awayTeamId: "A",
+        homeScore: 3,
+        awayScore: 2,
+        kickoffMs: JAN_1 + 2_000,
+      }),
+      makeMatch({
+        id: "draw",
+        homeTeamId: "A",
+        awayTeamId: "B",
+        homeScore: 0,
+        awayScore: 0,
+        kickoffMs: JAN_1 + 3_000,
+      }),
+    ],
+  });
+
+  assert.deepEqual(
+    [
+      all.played,
+      all.teamAWins,
+      all.draws,
+      all.teamBWins,
+      all.teamAGoals,
+      all.teamBGoals,
+    ],
+    [3, 1, 1, 1, 6, 4],
+  );
+  const reversed = getAllHeadToHead({
+    teamAId: "B",
+    teamBId: "A",
+    allMatches: [
+      makeMatch({
+        id: "a-home-win",
+        homeTeamId: "A",
+        awayTeamId: "B",
+        homeScore: 4,
+        awayScore: 1,
+        kickoffMs: JAN_1 + 1_000,
+      }),
+      makeMatch({
+        id: "b-home-win",
+        homeTeamId: "B",
+        awayTeamId: "A",
+        homeScore: 3,
+        awayScore: 2,
+        kickoffMs: JAN_1 + 2_000,
+      }),
+    ],
+  });
+  assert.deepEqual(
+    [
+      reversed.teamAWins,
+      reversed.draws,
+      reversed.teamBWins,
+      reversed.teamAGoals,
+      reversed.teamBGoals,
+    ],
+    [1, 0, 1, 4, 6],
+  );
+  assert.deepEqual(
+    reversed.meetings.map((meeting) => [
+      meeting.teamAGoals,
+      meeting.teamBGoals,
+      meeting.teamAWasHome,
+    ]),
+    [
+      [3, 2, true],
+      [1, 4, false],
+    ],
+  );
+});
+
+test("getAllHeadToHead returns empty for identical teams and ignores invalid matches", () => {
+  const allMatches = [
+    makeMatch({ id: "deleted", deleted: true }),
+    makeMatch({ id: "upcoming", status: "upcoming" }),
+    makeMatch({ id: "unscored", awayScore: null }),
+    makeMatch({ id: "valid" }),
+  ];
+  assert.deepEqual(
+    getAllHeadToHead({ teamAId: "A", teamBId: "A", allMatches }),
+    {
+      played: 0,
+      teamAWins: 0,
+      draws: 0,
+      teamBWins: 0,
+      teamAGoals: 0,
+      teamBGoals: 0,
+      meetings: [],
+    },
+  );
+  assert.deepEqual(
+    getAllHeadToHead({ teamAId: "A", teamBId: "B", allMatches }).meetings.map(
+      (meeting) => meeting.matchId,
+    ),
+    ["valid"],
+  );
+});
+
+test("getAllHeadToHead sorts missing kickoff times by matchDay", () => {
+  const all = getAllHeadToHead({
+    teamAId: "A",
+    teamBId: "B",
+    allMatches: [
+      makeMatch({ id: "day3", kickoffMs: null, matchDay: 3 }),
+      makeMatch({ id: "day1", kickoffMs: null, matchDay: 1 }),
+      makeMatch({ id: "day2", kickoffMs: null, matchDay: 2 }),
+    ],
+  });
+  assert.deepEqual(
+    all.meetings.map((meeting) => meeting.matchId),
+    ["day3", "day2", "day1"],
+  );
+});
+
+test("getOpponentRecords aggregates records and sorts by played then opponent id", () => {
+  const records = getOpponentRecords({
+    teamId: "A",
+    allMatches: [
+      makeMatch({
+        id: "b-win",
+        homeTeamId: "A",
+        awayTeamId: "B",
+        homeScore: 2,
+        awayScore: 0,
+        kickoffMs: JAN_1 + 1_000,
+      }),
+      makeMatch({
+        id: "c-draw",
+        homeTeamId: "C",
+        awayTeamId: "A",
+        homeScore: 1,
+        awayScore: 1,
+        kickoffMs: JAN_1 + 2_000,
+      }),
+      makeMatch({
+        id: "b-loss",
+        homeTeamId: "B",
+        awayTeamId: "A",
+        homeScore: 3,
+        awayScore: 1,
+        kickoffMs: JAN_1 + 3_000,
+      }),
+      makeMatch({
+        id: "c-win",
+        homeTeamId: "A",
+        awayTeamId: "C",
+        homeScore: 4,
+        awayScore: 2,
+        kickoffMs: JAN_1 + 4_000,
+      }),
+      makeMatch({ id: "ignored", homeTeamId: "A", awayTeamId: "D", deleted: true }),
+    ],
+  });
+
+  assert.deepEqual(
+    records.map((record) => [record.opponentId, record.played]),
+    [["B", 2], ["C", 2]],
+  );
+  const byOpponent = new Map(records.map((record) => [record.opponentId, record]));
+  assert.deepEqual(byOpponent.get("B"), {
+    opponentId: "B",
+    played: 2,
+    wins: 1,
+    draws: 0,
+    losses: 1,
+    goalsFor: 3,
+    goalsAgainst: 3,
+    lastResult: "L",
+    lastMeetingMs: JAN_1 + 3_000,
+  });
+  assert.deepEqual(byOpponent.get("C"), {
+    opponentId: "C",
+    played: 2,
+    wins: 1,
+    draws: 1,
+    losses: 0,
+    goalsFor: 5,
+    goalsAgainst: 3,
+    lastResult: "W",
+    lastMeetingMs: JAN_1 + 4_000,
+  });
+  for (const record of records) {
+    assert.equal(record.wins + record.draws + record.losses, record.played);
+  }
+});
+
+test("getOpponentRecords returns no records for a team with no matches", () => {
+  assert.deepEqual(getOpponentRecords({ teamId: "missing", allMatches: [] }), []);
 });

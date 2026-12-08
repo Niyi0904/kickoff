@@ -22,6 +22,7 @@ import {
   Radio,
   ArrowRightLeft,
   ClipboardCheck,
+  GitCompareArrows,
 } from "lucide-react";
 import { useMyLinkedPlayer } from '@/app/hooks/usePlayerLinking';
 import { useAppContext } from "@/app/context/AppDataContext";
@@ -37,6 +38,7 @@ const navItems = [
   { path: "/stats", label: "Stats", icon: TrendingUp },
   { path: "/analytics", label: "Analytics", icon: BarChart2 },
   { path: "/standings", label: "Standings", icon: Trophy },
+  { path: "/head-to-head", label: "Head-to-Head", icon: GitCompareArrows },
   { path: "/matches", label: "Matches", icon: ClipboardList },
   { path: "/", label: "Public Home", icon: Globe2 },
 ];

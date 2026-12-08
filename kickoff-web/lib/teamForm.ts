@@ -116,16 +116,22 @@ function hasBothScores(
   return match.homeScore !== null && match.awayScore !== null;
 }
 
+export function isCountablePlayed(match: MatchLite): boolean {
+  return (
+    match.status === "played" &&
+    !match.deleted &&
+    hasBothScores(match)
+  );
+}
+
 function eligibleMatches(
   currentMatch: MatchLite,
   allMatches: readonly MatchLite[],
 ): MatchLite[] {
   return allMatches.filter(
     (match) =>
-      match.status === "played" &&
-      !match.deleted &&
+      isCountablePlayed(match) &&
       match.id !== currentMatch.id &&
-      hasBothScores(match) &&
       isBefore(match, currentMatch),
   );
 }
@@ -252,6 +258,126 @@ export function getHeadToHead({
           });
 
   return result;
+}
+
+export interface AllHeadToHeadInput {
+  teamAId: string;
+  teamBId: string;
+  allMatches: readonly MatchLite[];
+}
+
+export interface OpponentRecord {
+  opponentId: string;
+  played: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  lastResult: FormResult | null;
+  lastMeetingMs: number | null;
+}
+
+function emptyHeadToHead(): HeadToHead {
+  return {
+    played: 0,
+    teamAWins: 0,
+    draws: 0,
+    teamBWins: 0,
+    teamAGoals: 0,
+    teamBGoals: 0,
+    meetings: [],
+  };
+}
+
+export function getAllHeadToHead({
+  teamAId,
+  teamBId,
+  allMatches,
+}: AllHeadToHeadInput): HeadToHead {
+  if (teamAId === teamBId) return emptyHeadToHead();
+
+  const eligible = allMatches
+    .filter(
+      (match) =>
+        isCountablePlayed(match) &&
+        ((match.homeTeamId === teamAId && match.awayTeamId === teamBId) ||
+          (match.homeTeamId === teamBId && match.awayTeamId === teamAId)),
+    )
+    .filter(hasBothScores);
+  const chronological = [...eligible].sort(compareChronological);
+  const result = emptyHeadToHead();
+
+  for (const match of chronological) {
+    const teamAWasHome = match.homeTeamId === teamAId;
+    const teamAGoals = teamAWasHome ? match.homeScore : match.awayScore;
+    const teamBGoals = teamAWasHome ? match.awayScore : match.homeScore;
+    result.played += 1;
+    result.teamAGoals += teamAGoals;
+    result.teamBGoals += teamBGoals;
+    if (teamAGoals > teamBGoals) result.teamAWins += 1;
+    else if (teamAGoals < teamBGoals) result.teamBWins += 1;
+    else result.draws += 1;
+  }
+
+  result.meetings = chronological.reverse().map((match) => {
+    const teamAWasHome = match.homeTeamId === teamAId;
+    return {
+      matchId: match.id,
+      teamAGoals: teamAWasHome ? match.homeScore : match.awayScore,
+      teamBGoals: teamAWasHome ? match.awayScore : match.homeScore,
+      teamAWasHome,
+      kickoffMs: match.kickoffMs ?? null,
+    };
+  });
+  return result;
+}
+
+export function getOpponentRecords({
+  teamId,
+  allMatches,
+}: {
+  teamId: string;
+  allMatches: readonly MatchLite[];
+}): OpponentRecord[] {
+  const records = new Map<string, OpponentRecord>();
+  const matches = allMatches
+    .filter(
+      (match) =>
+        isCountablePlayed(match) &&
+        (match.homeTeamId === teamId || match.awayTeamId === teamId),
+    )
+    .sort(compareChronological);
+
+  for (const match of matches) {
+    const entry = toFormEntry(teamId, match);
+    if (!entry) continue;
+
+    const record = records.get(entry.opponentId) ?? {
+      opponentId: entry.opponentId,
+      played: 0,
+      wins: 0,
+      draws: 0,
+      losses: 0,
+      goalsFor: 0,
+      goalsAgainst: 0,
+      lastResult: null,
+      lastMeetingMs: null,
+    };
+    record.played += 1;
+    record.goalsFor += entry.goalsFor;
+    record.goalsAgainst += entry.goalsAgainst;
+    if (entry.result === "W") record.wins += 1;
+    else if (entry.result === "D") record.draws += 1;
+    else record.losses += 1;
+    record.lastResult = entry.result;
+    record.lastMeetingMs = match.kickoffMs ?? null;
+    records.set(entry.opponentId, record);
+  }
+
+  return [...records.values()].sort(
+    (a, b) => b.played - a.played || a.opponentId.localeCompare(b.opponentId),
+  );
 }
 
 export function formSummary(entries: readonly FormEntry[]): {
