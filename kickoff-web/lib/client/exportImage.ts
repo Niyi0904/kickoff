@@ -10,18 +10,25 @@ export interface ExportNodeOptions {
   scale?: number;
 }
 
-const KICKOFF_WATERMARK_TEXT = "KICKOFF";
-
 async function addKickoffWatermark(blob: Blob): Promise<Blob> {
   const objectUrl = URL.createObjectURL(blob);
+  const logoUrl = "/kickoff-logo-wordmark.png";
 
   try {
-    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const [image, logo] = await Promise.all([
+      new Promise<HTMLImageElement>((resolve, reject) => {
       const element = new Image();
       element.onload = () => resolve(element);
       element.onerror = () => reject(new Error("Couldn't load exported image."));
       element.src = objectUrl;
-    });
+      }),
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const element = new Image();
+        element.onload = () => resolve(element);
+        element.onerror = () => reject(new Error("Couldn't load the Kickoff wordmark."));
+        element.src = logoUrl;
+      }),
+    ]);
 
     const canvas = document.createElement("canvas");
     canvas.width = image.naturalWidth;
@@ -31,29 +38,17 @@ async function addKickoffWatermark(blob: Blob): Promise<Blob> {
 
     context.drawImage(image, 0, 0);
 
-    const fontSize = Math.max(18, Math.round(canvas.width * 0.018));
-    const paddingX = Math.max(14, Math.round(canvas.width * 0.012));
-    const paddingY = Math.max(8, Math.round(fontSize * 0.36));
-    context.font = `900 ${fontSize}px Arial, sans-serif`;
-    context.textBaseline = "middle";
-    const textWidth = context.measureText(KICKOFF_WATERMARK_TEXT).width;
-    const pillWidth = textWidth + paddingX * 2;
-    const pillHeight = fontSize + paddingY * 2;
     const margin = Math.max(12, Math.round(canvas.width * 0.012));
-    const pillX = canvas.width - pillWidth - margin;
-    const pillY = canvas.height - pillHeight - margin;
+    const maxLogoWidth = Math.round(canvas.width * 0.16);
+    const logoWidth = Math.min(maxLogoWidth, logo.naturalWidth);
+    const logoHeight =
+      logo.naturalHeight > 0
+        ? logoWidth * (logo.naturalHeight / logo.naturalWidth)
+        : logoWidth * 0.25;
+    const logoX = (canvas.width - logoWidth) / 2;
+    const logoY = margin;
 
-    context.fillStyle = "rgba(6, 12, 10, 0.78)";
-    context.beginPath();
-    context.roundRect(pillX, pillY, pillWidth, pillHeight, pillHeight / 2);
-    context.fill();
-
-    context.fillStyle = "#38b86a";
-    context.fillText(
-      KICKOFF_WATERMARK_TEXT,
-      pillX + paddingX,
-      pillY + pillHeight / 2,
-    );
+    context.drawImage(logo, logoX, logoY, logoWidth, logoHeight);
 
     return await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
