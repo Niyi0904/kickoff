@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { FormationEditor } from "@/components/formation/FormationEditor";
+import { TeamHeadToHeadCard } from "@/components/teams/TeamHeadToHeadCard";
 import { resolveFormation } from "@/lib/formation";
 import { isLineupLocked, resolveKickoffAt } from "@/lib/kickoff";
 import { useLeagueSettings } from "@/app/hooks/use-leagueSettings";
@@ -299,6 +300,8 @@ export default function TeamProfile() {
               </div>
             </CardContent>
           </Card>
+
+          <TeamHeadToHeadCard teamId={team.id} teams={teams} matches={matches} />
         </div>
       </div>
 

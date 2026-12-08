@@ -5,7 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
     Settings, Calendar, Trophy, Save, RefreshCw,
     Shield, CheckCircle2, Clock, Hash, MapPin,
-    ChevronRight, AlertTriangle, Globe, Lock
+    AlertTriangle, Globe, Lock
 } from 'lucide-react';
 import { useAppContext } from '@/app/context/AppDataContext';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
@@ -18,6 +18,20 @@ import { doc, setDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useToast } from '@/app/hooks/use-toast';
 import { cn } from '@/lib/utils';
+import {
+    MAX_ZONE_COUNT,
+    MAX_ZONE_LABEL_LENGTH,
+    sanitizeZoneCount,
+    sanitizeZoneLabel,
+} from '@/lib/standingsView';
+
+function normalizeZoneCountInput(
+    value: string,
+    setValue: (next: string) => void,
+) {
+    const digits = value.replace(/\D/g, '').slice(0, 2);
+    setValue(digits === '' ? '' : String(Math.min(MAX_ZONE_COUNT, Number(digits))));
+}
 
 export default function SettingsPage() {
     return (
@@ -135,6 +149,10 @@ function SettingsContent() {
     const [pointsLoss, setPointsLoss] = useState('0');
     const [yellowsPerBan, setYellowsPerBan] = useState('3');
     const [lineupLockHours, setLineupLockHours] = useState('24');
+    const [standingsTopZoneCount, setStandingsTopZoneCount] = useState('1');
+    const [standingsTopZoneLabel, setStandingsTopZoneLabel] = useState('Champion');
+    const [standingsBottomZoneCount, setStandingsBottomZoneCount] = useState('0');
+    const [standingsBottomZoneLabel, setStandingsBottomZoneLabel] = useState('Relegation');
 
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
     const [hasChanges, setHasChanges] = useState(false);
@@ -156,6 +174,10 @@ function SettingsContent() {
         setPointsLoss(String(settings.pointsLoss ?? 0));
         setYellowsPerBan(String(settings.yellowsPerBan ?? 3));
         setLineupLockHours(String(settings.lineupLockHours ?? 24));
+        setStandingsTopZoneCount(String(settings.standingsTopZoneCount ?? 1));
+        setStandingsTopZoneLabel(settings.standingsTopZoneLabel ?? 'Champion');
+        setStandingsBottomZoneCount(String(settings.standingsBottomZoneCount ?? 0));
+        setStandingsBottomZoneLabel(settings.standingsBottomZoneLabel ?? 'Relegation');
         setHasChanges(false);
     }, [settings]);
 
@@ -177,6 +199,10 @@ function SettingsContent() {
                 pointsLoss: Number(pointsLoss),
                 yellowsPerBan: Number(yellowsPerBan),
                 lineupLockHours: Number(lineupLockHours),
+                standingsTopZoneCount: sanitizeZoneCount(standingsTopZoneCount),
+                standingsTopZoneLabel: sanitizeZoneLabel(standingsTopZoneLabel, 'Champion'),
+                standingsBottomZoneCount: sanitizeZoneCount(standingsBottomZoneCount),
+                standingsBottomZoneLabel: sanitizeZoneLabel(standingsBottomZoneLabel, 'Relegation'),
             }, { merge: true });
 
             // Invalidate the settings cache so all components get fresh values
@@ -450,7 +476,99 @@ function SettingsContent() {
                 </div>
             </SettingsSection>
 
-            {/* ── Section 5: Discipline Rules ─────────────────────────────── */}
+            {/* ── Section 5: Standings Zones ─────────────────────────────── */}
+            <SettingsSection
+                icon={Trophy}
+                title="Standings Zones"
+                description="Highlight important positions in the league table"
+                delay={0.225}
+            >
+                <SettingRow
+                    label="Top Zone Size"
+                    hint="How many top positions to highlight (0–10)"
+                >
+                    <div className="flex items-center gap-3">
+                        <div className="relative w-28">
+                            <Hash className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+                            <Input
+                                type="number"
+                                min="0"
+                                max={MAX_ZONE_COUNT}
+                                value={standingsTopZoneCount}
+                                onChange={(e) => {
+                                    normalizeZoneCountInput(e.target.value, setStandingsTopZoneCount);
+                                    markChanged();
+                                }}
+                                className="pl-9 bg-background border-border focus:border-primary font-bold"
+                            />
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                            Use 0 to hide the top zone.
+                        </p>
+                    </div>
+                </SettingRow>
+
+                <SettingRow
+                    label="Top Zone Label"
+                    hint={`Shown in the table legend (max ${MAX_ZONE_LABEL_LENGTH} characters)`}
+                >
+                    <Input
+                        maxLength={MAX_ZONE_LABEL_LENGTH}
+                        value={standingsTopZoneLabel}
+                        onChange={(e) => {
+                            setStandingsTopZoneLabel(e.target.value.slice(0, MAX_ZONE_LABEL_LENGTH));
+                            markChanged();
+                        }}
+                        placeholder="e.g. Champion"
+                        className="bg-background border-border focus:border-primary"
+                    />
+                </SettingRow>
+
+                <div className="border-t border-border/50" />
+
+                <SettingRow
+                    label="Bottom Zone Size"
+                    hint="How many bottom positions to highlight (0–10)"
+                >
+                    <div className="flex items-center gap-3">
+                        <div className="relative w-28">
+                            <Hash className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+                            <Input
+                                type="number"
+                                min="0"
+                                max={MAX_ZONE_COUNT}
+                                value={standingsBottomZoneCount}
+                                onChange={(e) => {
+                                    normalizeZoneCountInput(e.target.value, setStandingsBottomZoneCount);
+                                    markChanged();
+                                }}
+                                className="pl-9 bg-background border-border focus:border-primary font-bold"
+                            />
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                            Use 0 to hide the bottom zone.
+                        </p>
+                    </div>
+                </SettingRow>
+
+                <SettingRow
+                    label="Bottom Zone Label"
+                    hint={`Shown in the table legend (max ${MAX_ZONE_LABEL_LENGTH} characters)`}
+                >
+                    <Input
+                        maxLength={MAX_ZONE_LABEL_LENGTH}
+                        value={standingsBottomZoneLabel}
+                        onChange={(e) => {
+                            setStandingsBottomZoneLabel(e.target.value.slice(0, MAX_ZONE_LABEL_LENGTH));
+                            markChanged();
+                        }}
+                        placeholder="e.g. Relegation"
+                        className="bg-background border-border focus:border-primary"
+                    />
+                </SettingRow>
+            </SettingsSection>
+
+            {/* ── Section 6: Discipline Rules ─────────────────────────────── */}
             <SettingsSection
                 icon={Shield}
                 title="Discipline Rules"
@@ -534,6 +652,10 @@ function SettingsContent() {
                                 setPointsLoss(String(settings.pointsLoss ?? 0));
                                 setYellowsPerBan(String(settings.yellowsPerBan ?? 3));
                                 setLineupLockHours(String(settings.lineupLockHours ?? 24));
+                                setStandingsTopZoneCount(String(settings.standingsTopZoneCount ?? 1));
+                                setStandingsTopZoneLabel(settings.standingsTopZoneLabel ?? 'Champion');
+                                setStandingsBottomZoneCount(String(settings.standingsBottomZoneCount ?? 0));
+                                setStandingsBottomZoneLabel(settings.standingsBottomZoneLabel ?? 'Relegation');
                                 setHasChanges(false);
                             }}
                         >

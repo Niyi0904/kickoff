@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test lib/kickoff.test.mts lib/matchLineups.test.mts lib/matchLineupPermissions.test.mts lib/suspensions.test.mts lib/transferEngine.test.mts",
+    "test": "node --test lib/kickoff.test.mts lib/matchLineups.test.mts lib/matchLineupPermissions.test.mts lib/suspensions.test.mts lib/transferEngine.test.mts lib/teamForm.test.mts lib/standingsView.test.mts lib/standingsCalc.test.mts",
     "test:rules": "firebase emulators:exec --only firestore --project demo-kickoff-rules \"node --test firestore.rules.test.mts\"",
     "backfill:kickoff": "jiti scripts/backfillKickoffAt.ts",
     "backfill:kickoff:apply": "jiti scripts/backfillKickoffAt.ts --apply",

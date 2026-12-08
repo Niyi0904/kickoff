@@ -182,6 +182,37 @@ export function getTeamForm({
   return entries.slice(-Math.floor(limit));
 }
 
+export interface LatestFormInput {
+  teamId: string;
+  allMatches: readonly MatchLite[];
+  limit?: number;
+  venue?: "all" | "home" | "away";
+}
+
+export function getLatestForm({
+  teamId,
+  allMatches,
+  limit = 5,
+  venue = "all",
+}: LatestFormInput): FormEntry[] {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+
+  const entries = allMatches
+    .filter(
+      (match) =>
+        isCountablePlayed(match) &&
+          (match.homeTeamId === teamId || match.awayTeamId === teamId) &&
+          (venue === "all" ||
+            (venue === "home" && match.homeTeamId === teamId) ||
+            (venue === "away" && match.awayTeamId === teamId)),
+    )
+    .sort(compareChronological)
+    .map((match) => toFormEntry(teamId, match))
+    .filter((entry): entry is FormEntry => entry !== null);
+
+  return entries.slice(-Math.floor(limit));
+}
+
 export interface HeadToHeadInput {
   teamAId: string;
   teamBId: string;

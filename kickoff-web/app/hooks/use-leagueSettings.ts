@@ -16,6 +16,10 @@ export interface LeagueSettings {
   yellowsPerBan:  number;
   /** Hours before kickoff that team-manager lineup edits close. */
   lineupLockHours: number;
+  standingsTopZoneCount: number;
+  standingsTopZoneLabel: string;
+  standingsBottomZoneCount: number;
+  standingsBottomZoneLabel: string;
 }
 
 export const DEFAULT_SETTINGS: LeagueSettings = {
@@ -29,6 +33,10 @@ export const DEFAULT_SETTINGS: LeagueSettings = {
   pointsLoss:     0,
   yellowsPerBan:  3,
   lineupLockHours: 24,
+  standingsTopZoneCount: 1,
+  standingsTopZoneLabel: 'Champion',
+  standingsBottomZoneCount: 0,
+  standingsBottomZoneLabel: 'Relegation',
 };
 
 async function fetchLeagueSettings(): Promise<LeagueSettings> {
@@ -52,6 +60,14 @@ async function fetchLeagueSettings(): Promise<LeagueSettings> {
     pointsLoss:     d.pointsLoss     ?? DEFAULT_SETTINGS.pointsLoss,
     yellowsPerBan:  d.yellowsPerBan  ?? DEFAULT_SETTINGS.yellowsPerBan,
     lineupLockHours: d.lineupLockHours ?? DEFAULT_SETTINGS.lineupLockHours,
+    standingsTopZoneCount:
+      d.standingsTopZoneCount ?? DEFAULT_SETTINGS.standingsTopZoneCount,
+    standingsTopZoneLabel:
+      d.standingsTopZoneLabel ?? DEFAULT_SETTINGS.standingsTopZoneLabel,
+    standingsBottomZoneCount:
+      d.standingsBottomZoneCount ?? DEFAULT_SETTINGS.standingsBottomZoneCount,
+    standingsBottomZoneLabel:
+      d.standingsBottomZoneLabel ?? DEFAULT_SETTINGS.standingsBottomZoneLabel,
   };
 }
 

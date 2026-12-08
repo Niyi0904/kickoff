@@ -5,6 +5,7 @@ import {
   formSummary,
   getAllHeadToHead,
   getHeadToHead,
+  getLatestForm,
   getOpponentRecords,
   getTeamForm,
   isCountablePlayed,
@@ -351,6 +352,64 @@ test("getTeamForm limit zero returns no entries", () => {
   assert.deepEqual(form, []);
 });
 
+test("getLatestForm returns the latest five valid results oldest to newest", () => {
+  const allMatches = [
+    makeMatch({ id: "old", kickoffMs: JAN_1 + 1_000 }),
+    makeMatch({ id: "deleted", deleted: true, kickoffMs: JAN_1 + 2_000 }),
+    makeMatch({ id: "upcoming", status: "upcoming", kickoffMs: JAN_1 + 3_000 }),
+    makeMatch({
+      id: "unscored",
+      homeScore: null,
+      awayScore: null,
+      kickoffMs: JAN_1 + 4_000,
+    }),
+    makeMatch({ id: "other-team", homeTeamId: "C", awayTeamId: "D", kickoffMs: JAN_1 + 5_000 }),
+    makeMatch({
+      id: "latest-win",
+      homeTeamId: "B",
+      awayTeamId: "A",
+      homeScore: 0,
+      awayScore: 4,
+      kickoffMs: JAN_1 + 6_000,
+    }),
+    makeMatch({ id: "m1", kickoffMs: JAN_1 + 7_000 }),
+    makeMatch({ id: "m2", kickoffMs: JAN_1 + 8_000 }),
+    makeMatch({ id: "m3", kickoffMs: JAN_1 + 9_000 }),
+    makeMatch({ id: "m4", kickoffMs: JAN_1 + 10_000 }),
+  ];
+
+  const form = getLatestForm({ teamId: "A", allMatches });
+
+  assert.deepEqual(
+    form.map((entry) => entry.matchId),
+    ["latest-win", "m1", "m2", "m3", "m4"],
+  );
+  assert.deepEqual(
+    form.map((entry) => entry.result),
+    ["W", "W", "W", "W", "W"],
+  );
+  assert.equal(form[0].goalsFor, 4);
+  assert.equal(form[0].wasHome, false);
+});
+
+test("getLatestForm honours the limit and returns no entries without matches", () => {
+  const allMatches = Array.from({ length: 6 }, (_, index) =>
+    makeMatch({ id: `m${index + 1}`, kickoffMs: JAN_1 + (index + 1) * 1_000 }),
+  );
+
+  assert.deepEqual(
+    getLatestForm({ teamId: "A", allMatches, limit: 2 }).map(
+      (entry) => entry.matchId,
+    ),
+    ["m5", "m6"],
+  );
+  assert.deepEqual(
+    getLatestForm({ teamId: "A", allMatches, limit: 0 }),
+    [],
+  );
+  assert.deepEqual(getLatestForm({ teamId: "missing", allMatches }), []);
+});
+
 test("formSummary counts wins, draws and losses", () => {
   const summary = formSummary([
     { matchId: "1", result: "W", goalsFor: 2, goalsAgainst: 1, opponentId: "B", wasHome: true },
@@ -640,4 +699,19 @@ test("getOpponentRecords aggregates records and sorts by played then opponent id
 
 test("getOpponentRecords returns no records for a team with no matches", () => {
   assert.deepEqual(getOpponentRecords({ teamId: "missing", allMatches: [] }), []);
+});
+
+test("getLatestForm filters home and away venues", () => {
+  const allMatches = [
+    makeMatch({ id: "home", homeTeamId: "A", awayTeamId: "B", kickoffMs: JAN_1 + 1_000 }),
+    makeMatch({ id: "away", homeTeamId: "B", awayTeamId: "A", kickoffMs: JAN_1 + 2_000 }),
+  ];
+  assert.deepEqual(
+    getLatestForm({ teamId: "A", allMatches, venue: "home" }).map((entry) => entry.matchId),
+    ["home"],
+  );
+  assert.deepEqual(
+    getLatestForm({ teamId: "A", allMatches, venue: "away" }).map((entry) => entry.matchId),
+    ["away"],
+  );
 });

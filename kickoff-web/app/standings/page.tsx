@@ -1,13 +1,33 @@
 'use client';
 
 import { motion } from "framer-motion";
-import { Download, Trophy } from "lucide-react";
+import { Download } from "lucide-react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useAppContext } from "@/app/context/AppDataContext";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { useLeagueSettings } from "@/app/hooks/use-leagueSettings";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { Button } from "@/components/ui/button";
-import { useRef } from "react";
+import { StandingsTable } from "@/components/standings/StandingsTable";
+import { useMemo, useRef, useState } from "react";
 import { domToPng } from 'modern-screenshot';
+import { cn } from "@/lib/utils";
+import {
+  sanitizeZoneCount,
+  sanitizeZoneLabel,
+  type StandingsZoneSettings,
+} from "@/lib/standingsView";
+import {
+  getLatestForm,
+  toMatchLite,
+  type FormEntry,
+} from "@/lib/teamForm";
+import {
+  computePositionMovement,
+  computeStandingsTable,
+  getNextFixture,
+  type StandingsVenue,
+} from "@/lib/standingsCalc";
+import type { NextFixtureTeam } from "@/components/standings/NextFixtureCell";
 
 export default function StandingsPage() {
   return (
@@ -18,17 +38,182 @@ export default function StandingsPage() {
 }
 
 function StandingsContent() {
-  // const { getStandings } = useAppContext();
-  // const standings = getStandings();
-
-  const { standings } = useAppContext();
-
+  const { teams, matches } = useAppContext();
+  const { settings } = useLeagueSettings();
+  const searchParams = useSearchParams();
+  const pathname = usePathname();
+  const router = useRouter();
+  const requestedView = searchParams.get("view");
+  const view: StandingsVenue =
+    requestedView === "home" || requestedView === "away"
+      ? requestedView
+      : "all";
   const exportRef = useRef<HTMLDivElement>(null);
+  const [exporting, setExporting] = useState(false);
+
+  const matchLites = useMemo(() => matches.map(toMatchLite), [matches]);
+
+  const points = useMemo(
+    () => ({
+      win: settings.pointsWin,
+      draw: settings.pointsDraw,
+      loss: settings.pointsLoss,
+    }),
+    [settings.pointsWin, settings.pointsDraw, settings.pointsLoss],
+  );
+
+  const teamIds = useMemo(
+    () => teams.map((team) => team.id),
+    [teams],
+  );
+
+  const calcByView = useMemo(
+    () => ({
+      all: computeStandingsTable({
+        teamIds,
+        matches: matchLites,
+        points,
+        venue: "all",
+      }),
+      home: computeStandingsTable({
+        teamIds,
+        matches: matchLites,
+        points,
+        venue: "home",
+      }),
+      away: computeStandingsTable({
+        teamIds,
+        matches: matchLites,
+        points,
+        venue: "away",
+      }),
+    }),
+    [teamIds, matchLites, points],
+  );
+
+  const teamById = useMemo(
+    () => new Map(teams.map((team) => [team.id, team])),
+    [teams],
+  );
+
+  const selectedStandings = useMemo(
+    () =>
+      calcByView[view].map((row) => {
+        const team = teamById.get(row.teamId);
+        return {
+          id: row.teamId,
+          name: team?.name ?? "Unknown team",
+          logo: team?.logo ?? null,
+          color: team?.primaryColor ?? "#52525b",
+          played: row.played,
+          won: row.wins,
+          drawn: row.draws,
+          lost: row.losses,
+          gf: row.goalsFor,
+          ga: row.goalsAgainst,
+          gd: row.goalDifference,
+          pts: row.points,
+        };
+      }),
+    [calcByView, view, teamById],
+  );
+
+  const formByTeam = useMemo(() => {
+    const table = new Map<string, FormEntry[]>();
+    for (const team of teams) {
+      table.set(
+        team.id,
+        getLatestForm({
+          teamId: team.id,
+          allMatches: matchLites,
+          venue: view,
+        }),
+      );
+    }
+    return table;
+  }, [teams, matchLites, view]);
+
+  const movementByTeam = useMemo(() => {
+    const movement = computePositionMovement({
+      teamIds,
+      matches: matchLites,
+      points,
+    });
+    return new Map(teamIds.map((teamId) => [teamId, movement[teamId] ?? null]));
+  }, [teamIds, matchLites, points]);
+
+  const nextFixtureByTeam = useMemo(
+    () =>
+      new Map(
+        teamIds.map((teamId) => [
+          teamId,
+          getNextFixture({ teamId, matches: matchLites }),
+        ]),
+      ),
+    [teamIds, matchLites],
+  );
+
+  const teamsById = useMemo(
+    () =>
+      new Map<string, NextFixtureTeam>(
+        teams.map((team) => [
+          team.id,
+          {
+            id: team.id,
+            name: team.name,
+            abbreviation: team.abbreviation,
+            logo: team.logo,
+            primaryColor: team.primaryColor,
+          },
+        ]),
+      ),
+    [teams],
+  );
+
+  const matchesById = useMemo(
+    () =>
+      new Map(
+        matches.map((match) => [
+          match.id,
+          { scheduledDate: match.scheduledDate, time: match.time },
+        ]),
+      ),
+    [matches],
+  );
+
+  const setView = (nextView: StandingsVenue) => {
+    const params = new URLSearchParams(searchParams.toString());
+    if (nextView === "all") params.delete("view");
+    else params.set("view", nextView);
+    const query = params.toString();
+    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
+  };
+
+  const zoneSettings: StandingsZoneSettings = useMemo(
+    () => ({
+      topZoneCount: sanitizeZoneCount(settings.standingsTopZoneCount),
+      topZoneLabel: sanitizeZoneLabel(
+        settings.standingsTopZoneLabel,
+        "Champion",
+      ),
+      bottomZoneCount: sanitizeZoneCount(settings.standingsBottomZoneCount),
+      bottomZoneLabel: sanitizeZoneLabel(
+        settings.standingsBottomZoneLabel,
+        "Relegation",
+      ),
+    }),
+    [settings],
+  );
 
   const downloadStandings = async () => {
-    if (!exportRef.current) return;
+    if (!exportRef.current || exporting) return;
 
     const appBg = getComputedStyle(document.body).backgroundColor;
+    setExporting(true);
+
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
 
     try {
       const dataUrl = await domToPng(exportRef.current, {
@@ -42,6 +227,8 @@ function StandingsContent() {
       link.click();
     } catch (err) {
       console.error("Full export failed", err);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -57,119 +244,58 @@ function StandingsContent() {
           <p className="text-muted-foreground mt-1">Season ranking and performance</p>
         </div>
 
-        <Button variant="outline" onClick={downloadStandings} className="gap-2">
+        <Button
+          variant="outline"
+          onClick={downloadStandings}
+          disabled={exporting}
+          className="gap-2"
+        >
           <Download className="w-4 h-4" /> Download UI
         </Button>
       </motion.div>
 
-      <div ref={exportRef} className="glass-card rounded-2xl overflow-hidden border border-border/50 shadow-xl min-w-0">
-        {/* Mobile: Card List */}
-        <div className="md:hidden space-y-2 p-4">
-          {standings.map((team: any, index: number) => (
-            <motion.div
-              key={team.id}
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ delay: index * 0.05 }}
-              className="min-w-0 bg-secondary/30 hover:bg-secondary/50 transition-colors rounded-lg border border-border/30 p-4"
-            >
-              <div className="flex items-start justify-between gap-3 mb-3">
-                <div className="min-w-0 flex items-center gap-3">
-                  <span className="flex h-8 w-8 items-center justify-center font-bold text-sm text-muted-foreground shrink-0">{index + 1}</span>
-                  <div className="min-w-0 flex items-center gap-2">
-                    <Avatar className="h-8 w-8 rounded-md border border-border shrink-0">
-                      <AvatarImage src={team.logo} />
-                      <AvatarFallback style={{ backgroundColor: team.color }} className="text-[10px] text-white font-bold">
-                        {team.name.substring(0, 2).toUpperCase()}
-                      </AvatarFallback>
-                    </Avatar>
-                    <span className="font-bold text-sm truncate text-foreground">{team.name}</span>
-                  </div>
-                </div>
-                <div className="shrink-0">
-                  <span className="bg-primary/20 text-primary px-3 py-1 rounded-full font-bold text-sm">
-                    {team.pts}
-                  </span>
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2 text-xs">
-                <div className="bg-background/50 rounded p-2 text-center">
-                  <p className="text-muted-foreground text-[10px] mb-1">Record</p>
-                  <p className="font-bold text-foreground">{team.played}P {team.won}W {team.drawn}D {team.lost}L</p>
-                </div>
-                <div className="bg-background/50 rounded p-2 text-center">
-                  <p className="text-muted-foreground text-[10px] mb-1">Goals</p>
-                  <p className="font-bold text-foreground">{team.gf}F {team.ga}A ({team.gd > 0 ? '+' : ''}{team.gd})</p>
-                </div>
-                <div className="bg-background/50 rounded p-2 text-center">
-                  <p className="text-muted-foreground text-[10px] mb-1">GD</p>
-                  <p className="font-bold text-foreground">{team.gd > 0 ? '+' : ''}{team.gd}</p>
-                </div>
-              </div>
-            </motion.div>
-          ))}
-        </div>
-
-        {/* Desktop: Table */}
-        <div className="hidden md:block overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-secondary/50 text-[10px] uppercase tracking-widest text-muted-foreground font-bold">
-                <th className="px-4 py-4 text-center w-12">#</th>
-                <th className="px-4 py-4">Team</th>
-                <th className="px-2 py-4 text-center">P</th>
-                <th className="px-2 py-4 text-center hidden lg:table-cell">W</th>
-                <th className="px-2 py-4 text-center hidden lg:table-cell">D</th>
-                <th className="px-2 py-4 text-center hidden lg:table-cell">L</th>
-                <th className="px-2 py-4 text-center">GD</th>
-                <th className="px-4 py-4 text-center text-primary">PTS</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/40">
-              {standings.map((team: any, index: number) => (
-                <motion.tr
-                  key={team.id}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={{ delay: index * 0.05 }}
-                  className="hover:bg-primary/5 transition-colors group"
-                >
-                  <td className="px-4 py-4 text-center font-display font-bold text-muted-foreground group-hover:text-primary">
-                    {index + 1}
-                  </td>
-                  <td className="px-4 py-4">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <Avatar className="w-8 h-8 rounded-md border border-border shrink-0">
-                        <AvatarImage src={team.logo} />
-                        <AvatarFallback style={{ backgroundColor: team.color }} className="text-[10px] text-white font-bold">
-                          {team.name.substring(0, 2).toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                      <span className="font-bold text-sm md:text-base truncate">{team.name}</span>
-                    </div>
-                  </td>
-                  <td className="px-2 py-4 text-center font-medium">{team.played}</td>
-                  <td className="px-2 py=4 text-center hidden lg:table-cell text-mutedForeground">{team.won}</td>
-                  <td className="px-2 py=4 text-center hidden lg:table-cell text-mutedForeground">{team.drawn}</td>
-                  <td className="px-2 py=4 text-center hidden lg:table-cell text-mutedForeground">{team.lost}</td>
-                  <td className="px-2 py=4 text-center font-mono text-sm">{team.gd > 0 ? `+${team.gd}` : team.gd}</td>
-                  <td className="px-4 py=4 text-center">
-                    <span className="bg-primary/20 text-primary px=3 py=1 rounded-full font-bold	text-sm">
-                      {team.pts}
-                    </span>
-                  </td>
-                </motion.tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {standings.length === 0 && (
-        <div className="text-center py-10 text-muted-foreground">
-          No matches played yet. The table will update once results are recorded.
+      {!exporting && (
+        <div className="border-b-0 p-0">
+          <div className="grid w-full grid-cols-3 rounded-lg bg-secondary/60 p-1 md:w-[360px]" role="group" aria-label="Standings view">
+            {(["all", "home", "away"] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                onClick={() => setView(option)}
+                className={cn(
+                  "rounded-md px-3 py-2 text-xs font-bold uppercase tracking-wider transition-colors",
+                  view === option
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                aria-pressed={view === option}
+              >
+                {option}
+              </button>
+            ))}
+          </div>
         </div>
       )}
+
+      <div
+        ref={exportRef}
+        className={cn(
+          "glass-card rounded-2xl overflow-hidden border border-border/50 shadow-xl min-w-0",
+          exporting && "fixed left-[-10000px] top-0 w-[1500px] max-w-none",
+        )}
+      >
+        <StandingsTable
+          standings={selectedStandings}
+          formByTeam={formByTeam}
+          zoneSettings={zoneSettings}
+          view={view}
+          movementByTeam={movementByTeam}
+          nextFixtureByTeam={nextFixtureByTeam}
+          teamsById={teamsById}
+          matchesById={matchesById}
+          exportMode={exporting}
+        />
+      </div>
     </div>
   );
 }
