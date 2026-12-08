@@ -10,7 +10,10 @@ export interface ExportNodeOptions {
   scale?: number;
 }
 
-async function addKickoffWatermark(blob: Blob): Promise<Blob> {
+async function addKickoffWatermark(
+  blob: Blob,
+  backgroundColor: string,
+): Promise<Blob> {
   const objectUrl = URL.createObjectURL(blob);
   const logoUrl = "/kickoff-logo-wordmark.png";
 
@@ -30,25 +33,69 @@ async function addKickoffWatermark(blob: Blob): Promise<Blob> {
       }),
     ]);
 
+    const logoCanvas = document.createElement("canvas");
+    logoCanvas.width = logo.naturalWidth;
+    logoCanvas.height = logo.naturalHeight;
+    const logoContext = logoCanvas.getContext("2d", { willReadFrequently: true });
+    if (!logoContext) return blob;
+    logoContext.drawImage(logo, 0, 0);
+
+    const { data, width, height } = logoContext.getImageData(
+      0,
+      0,
+      logoCanvas.width,
+      logoCanvas.height,
+    );
+    let minX = width;
+    let minY = height;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (data[(y * width + x) * 4 + 3] <= 8) continue;
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+    if (maxX < minX || maxY < minY) return blob;
+
+    const logoSourceWidth = maxX - minX + 1;
+    const logoSourceHeight = maxY - minY + 1;
+    const margin = Math.max(12, Math.round(image.naturalWidth * 0.012));
+    const logoWidth = Math.min(
+      Math.round(image.naturalWidth * 0.14),
+      logoSourceWidth,
+    );
+    const logoHeight = Math.round(
+      logoWidth * (logoSourceHeight / logoSourceWidth),
+    );
+    const headerHeight = logoHeight + margin * 2;
+
     const canvas = document.createElement("canvas");
     canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
+    canvas.height = image.naturalHeight + headerHeight;
     const context = canvas.getContext("2d");
     if (!context) return blob;
 
-    context.drawImage(image, 0, 0);
-
-    const margin = Math.max(12, Math.round(canvas.width * 0.012));
-    const maxLogoWidth = Math.round(canvas.width * 0.16);
-    const logoWidth = Math.min(maxLogoWidth, logo.naturalWidth);
-    const logoHeight =
-      logo.naturalHeight > 0
-        ? logoWidth * (logo.naturalHeight / logo.naturalWidth)
-        : logoWidth * 0.25;
+    context.fillStyle = backgroundColor;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, headerHeight);
     const logoX = (canvas.width - logoWidth) / 2;
     const logoY = margin;
 
-    context.drawImage(logo, logoX, logoY, logoWidth, logoHeight);
+    context.drawImage(
+      logo,
+      minX,
+      minY,
+      logoSourceWidth,
+      logoSourceHeight,
+      logoX,
+      logoY,
+      logoWidth,
+      logoHeight,
+    );
 
     return await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
@@ -129,11 +176,13 @@ export async function exportNodeToBlob(
   try {
     return await addKickoffWatermark(
       await capture(node, scale, backgroundColor),
+      backgroundColor,
     );
   } catch {
     try {
       return await addKickoffWatermark(
         await capture(node, 1, backgroundColor),
+        backgroundColor,
       );
     } catch {
       throw new Error("Couldn't create the image. Please try again.");
