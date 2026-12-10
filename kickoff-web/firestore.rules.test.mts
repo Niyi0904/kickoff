@@ -685,11 +685,22 @@ describe('seasons: public read, league-scoped league-manager write', () => {
     );
   });
 
-  it('denies changing name, startDate, createdAt or createdBy', async () => {
+  it('allows renaming an active season', async () => {
     await seed('seasons/s1', SEASON);
+    await assertSucceeds(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), { name: 'Renamed' }),
+    );
+  });
+
+  it('denies renaming a closed season', async () => {
+    await seed('seasons/s1', { ...SEASON, status: 'closed' });
     await assertFails(
       updateDoc(doc(as('league-manager-1'), 'seasons/s1'), { name: 'Renamed' }),
     );
+  });
+
+  it('denies changing startDate, createdAt or createdBy', async () => {
+    await seed('seasons/s1', SEASON);
     await assertFails(
       updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
         startDate: '2025-01-01',

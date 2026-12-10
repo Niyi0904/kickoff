@@ -14,7 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useLeagueSettings } from '@/app/hooks/use-leagueSettings';
 import { useQueryClient } from '@tanstack/react-query';
-import { doc, setDoc } from 'firebase/firestore';
+import { doc, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useToast } from '@/app/hooks/use-toast';
 import { cn } from '@/lib/utils';
@@ -187,8 +187,11 @@ function SettingsContent() {
     const handleSave = async () => {
         setSaveStatus('saving');
         try {
+            const trimmedSeasonName = seasonName.trim();
+            const savedSeasonName = trimmedSeasonName || settings.seasonName;
+
             await setDoc(doc(db, 'settings', 'league'), {
-                seasonName,
+                seasonName: savedSeasonName,
                 // Store as full ISO string for consistency
                 inviteDeadline: inviteDeadline ? `${inviteDeadline}:00` : '',
                 leagueVenue,
@@ -204,6 +207,16 @@ function SettingsContent() {
                 standingsBottomZoneCount: sanitizeZoneCount(standingsBottomZoneCount),
                 standingsBottomZoneLabel: sanitizeZoneLabel(standingsBottomZoneLabel, 'Relegation'),
             }, { merge: true });
+
+            // Keep the canonical season document in sync with the settings
+            // label. The settings field is the legacy display name; the season
+            // document is what the seasons UI reads.
+            if (trimmedSeasonName && settings.currentSeasonId) {
+                await updateDoc(doc(db, 'seasons', settings.currentSeasonId), {
+                    name: trimmedSeasonName,
+                });
+                queryClient.invalidateQueries({ queryKey: ['seasons'] });
+            }
 
             // Invalidate the settings cache so all components get fresh values
             queryClient.invalidateQueries({ queryKey: ['settings', 'league'] });

@@ -355,7 +355,8 @@ service cloud.firestore {
           'closedBy',
           'summary'
         ])
-        && request.resource.data.get('name', null) == resource.data.get('name', null)
+        && (request.resource.data.get('name', null) == resource.data.get('name', null)
+          || resource.data.get('status', null) == 'active')
         && request.resource.data.get('startDate', null) == resource.data.get('startDate', null)
         && request.resource.data.get('endDate', null) == resource.data.get('endDate', null)
         && request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null)
