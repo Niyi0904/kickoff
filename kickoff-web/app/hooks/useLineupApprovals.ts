@@ -15,6 +15,8 @@ import { db } from "@/lib/firebase";
 import { notifyLineupEvent } from "@/lib/notifyLineup";
 import type { MatchLineup } from "@/lib/matchLineups";
 import { useApproveLineup, useRejectLineup } from "@/app/hooks/useMatchLineups";
+import { useCurrentSeasonId } from "@/app/hooks/useSeasons";
+import { filterBySeason } from "@/lib/seasonScope";
 import { useToast } from "@/app/hooks/use-toast";
 
 const LINEUP_APPROVAL_KEYS = {
@@ -52,9 +54,10 @@ function errorMessage(error: unknown): string {
 
 export function usePendingLineups() {
   const { isLeagueManager, leagueId } = useAuthContext();
+  const currentSeasonId = useCurrentSeasonId();
 
   return useQuery({
-    queryKey: LINEUP_APPROVAL_KEYS.pending(leagueId ?? ""),
+    queryKey: [...LINEUP_APPROVAL_KEYS.pending(leagueId ?? ""), currentSeasonId ?? "all"],
     queryFn: async (): Promise<PendingLineup[]> => {
       if (!leagueId) throw new Error("League not found.");
       const snapshot = await getDocs(
@@ -65,13 +68,16 @@ export function usePendingLineups() {
         ),
       );
 
-      return snapshot.docs.map((lineupDoc) => {
+      const rows = snapshot.docs.map((lineupDoc) => {
         const lineup = lineupDoc.data() as MatchLineup;
         return {
           ...lineup,
           submittedAt: toDate(lineup.submittedAt),
         };
       });
+      // The approvals inbox is always for the CURRENT season; archived
+      // seasons must not leave stale approvals in the queue.
+      return filterBySeason(rows, currentSeasonId, currentSeasonId);
     },
     enabled: isLeagueManager && Boolean(leagueId),
     staleTime: 1000 * 60,
@@ -80,10 +86,11 @@ export function usePendingLineups() {
 
 export function useRecentLineupDecisions(limit = 10) {
   const { isLeagueManager, leagueId } = useAuthContext();
+  const currentSeasonId = useCurrentSeasonId();
   const safeLimit = Math.max(0, Math.floor(limit));
 
   return useQuery({
-    queryKey: [...LINEUP_APPROVAL_KEYS.decisions(leagueId ?? ""), safeLimit],
+    queryKey: [...LINEUP_APPROVAL_KEYS.decisions(leagueId ?? ""), safeLimit, currentSeasonId ?? "all"],
     queryFn: async (): Promise<RecentLineupDecision[]> => {
       if (!leagueId) throw new Error("League not found.");
       if (safeLimit === 0) return [];
@@ -97,7 +104,7 @@ export function useRecentLineupDecisions(limit = 10) {
             where("status", "==", "confirmed"),
             where("approvedAt", "!=", null),
             orderBy("approvedAt", "desc"),
-            firestoreLimit(safeLimit),
+            firestoreLimit(safeLimit * 2),
           ),
         ),
         getDocs(
@@ -107,7 +114,7 @@ export function useRecentLineupDecisions(limit = 10) {
             where("status", "==", "draft"),
             where("rejectedAt", "!=", null),
             orderBy("rejectedAt", "desc"),
-            firestoreLimit(safeLimit),
+            firestoreLimit(safeLimit * 2),
           ),
         ),
       ]);
@@ -132,7 +139,7 @@ export function useRecentLineupDecisions(limit = 10) {
         }),
       ];
 
-      return decisions
+      return filterBySeason(decisions, currentSeasonId, currentSeasonId)
         .sort((a, b) => b.decidedAt.getTime() - a.decidedAt.getTime())
         .slice(0, safeLimit);
     },

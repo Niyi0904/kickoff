@@ -1,6 +1,6 @@
 'use client';
 
-import { use } from "react";
+import { use, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   collection,
@@ -29,6 +29,7 @@ import {
   type UnmatchedAssist,
 } from "@/lib/matchTimeline";
 import { matchLineupId, type MatchLineup } from "@/lib/matchLineups";
+import { recordsInSameSeasonAs } from "@/lib/seasonScope";
 import type { Match, Player, Team, PlayerEvent } from "@/app/hooks/useAppData";
 
 interface PublicMatchDetail {
@@ -37,6 +38,7 @@ interface PublicMatchDetail {
   awayTeam: Team | null;
   venue: string;
   leagueName: string;
+  currentSeasonId: string | null;
   timelineEvents: TimelineEvent[];
   unmatchedAssists: UnmatchedAssist[];
   timelineError: boolean;
@@ -221,6 +223,10 @@ async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetai
     : DEFAULT_SETTINGS;
   const venue = settings.leagueVenue ?? DEFAULT_SETTINGS.leagueVenue;
   const leagueName = settings.seasonName ?? DEFAULT_SETTINGS.seasonName;
+  const currentSeasonId =
+    typeof settings.currentSeasonId === "string" && settings.currentSeasonId
+      ? settings.currentSeasonId
+      : null;
 
   if (!matchSnap.exists() || matchSnap.data().deletedAt) {
     return {
@@ -229,6 +235,7 @@ async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetai
       awayTeam: null,
       venue,
       leagueName,
+      currentSeasonId,
       timelineEvents: [],
       unmatchedAssists: [],
       timelineError: false,
@@ -294,6 +301,7 @@ async function fetchPublicMatchDetail(matchId: string): Promise<PublicMatchDetai
     awayTeam: mapTeam(awaySnap),
     venue,
     leagueName,
+    currentSeasonId,
     timelineEvents,
     unmatchedAssists,
     timelineError,
@@ -309,13 +317,44 @@ export default function PublicMatchDetailPage({
   params: Promise<{ matchId: string }>;
 }) {
   const { matchId } = use(params);
-  const backHref = "/public-league#fixtures";
 
   const { data, isLoading } = useQuery({
     queryKey: ["public-match", matchId],
     queryFn: () => fetchPublicMatchDetail(matchId),
     staleTime: 1000 * 60 * 2,
   });
+
+  const match = data?.match ?? null;
+  const currentSeasonId = data?.currentSeasonId ?? null;
+
+  // Form/head-to-head always use the match's own season, never the URL season.
+  const leagueMatches = useMemo(
+    () =>
+      match
+        ? recordsInSameSeasonAs(
+            match,
+            data?.leagueMatches ?? [],
+            currentSeasonId,
+          )
+        : [],
+    [match, data?.leagueMatches, currentSeasonId],
+  );
+
+  // Keep ?season= on the fixtures back link when the match is not current.
+  const backHref = useMemo(() => {
+    const matchSeasonId =
+      match && typeof match.seasonId === "string" && match.seasonId.trim()
+        ? match.seasonId
+        : currentSeasonId;
+    const keepSeason =
+      Boolean(matchSeasonId) &&
+      Boolean(currentSeasonId) &&
+      matchSeasonId !== currentSeasonId;
+    const query = keepSeason
+      ? `?season=${encodeURIComponent(matchSeasonId as string)}`
+      : "";
+    return `/public-league${query}#fixtures`;
+  }, [match, currentSeasonId]);
 
   if (isLoading) {
     return <MatchPageLoading backHref={backHref} />;
@@ -337,7 +376,7 @@ export default function PublicMatchDetailPage({
       unmatchedAssists={data.unmatchedAssists}
       timelineError={data.timelineError}
       frozenLineups={data.match.frozenLineups}
-      leagueMatches={data.leagueMatches}
+      leagueMatches={leagueMatches}
       lineupsSection={{
         lineups: data.lineups,
         players: data.lineupPlayers,

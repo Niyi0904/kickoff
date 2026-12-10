@@ -17,6 +17,8 @@ export interface LineupSnapshot {
 
 export interface MatchLineup extends LineupSnapshot {
   leagueId: string | null;
+  /** Season the lineup belongs to; legacy lineups fall back to the match's. */
+  seasonId?: string | null;
   matchId: string;
   teamId: string;
   status: LineupStatus;

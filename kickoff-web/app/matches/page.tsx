@@ -36,6 +36,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 
 import { generateFixtures, formatTime12h } from '@/lib/fixtures';
 import { useLeagueSettings } from "../hooks/use-leagueSettings";
+import { useSeason } from "@/app/context/SeasonContext";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 
 export default function MatchRecordsPage() {
@@ -49,6 +50,7 @@ export default function MatchRecordsPage() {
 
 function MatchRecordsContent() {
   const { matches, teams, isAdmin, deleteMatch, addMatchesBatch, deleteAllMatches, reorderMatches } = useAppContext();
+  const { isViewingCurrent } = useSeason();
   const { matchDay, defaultTime, seasonName } = useLeagueSettings();
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [matchToEdit, setMatchToEdit] = useState<any>(null);
@@ -254,7 +256,7 @@ function MatchRecordsContent() {
             <>
               {/* MOBILE VIEW: Add Match + Dropdown Menu */}
               <div className="flex md:hidden items-center gap-2">
-                <Button onClick={() => setIsAddDialogOpen(true)} className="gap-2 shadow-lg shadow-primary/20">
+                <Button onClick={() => setIsAddDialogOpen(true)} disabled={!isViewingCurrent} className="gap-2 shadow-lg shadow-primary/20">
                   <Plus className="w-4 h-4" /> Add Match
                 </Button>
 
@@ -265,7 +267,7 @@ function MatchRecordsContent() {
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-56">
-                    <DropdownMenuItem onClick={() => setIsGenDialogOpen(true)} disabled={isGenerating}>
+                    <DropdownMenuItem onClick={() => setIsGenDialogOpen(true)} disabled={isGenerating || !isViewingCurrent}>
                       <Sparkles className="w-4 h-4 mr-2 text-primary" /> Auto-Gen Fixtures
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={downloadMatchWeek}>
@@ -273,7 +275,7 @@ function MatchRecordsContent() {
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => setIsDeleteDialogOpen(true)}
-                      disabled={isDeleting || isGenerating}
+                      disabled={isDeleting || isGenerating || !isViewingCurrent}
                       className="text-destructive focus:text-destructive"
                     >
                       <Trash2 className="w-4 h-4 mr-2" /> Clear All
@@ -287,7 +289,7 @@ function MatchRecordsContent() {
                 <Button
                   variant="outline"
                   onClick={() => setIsDeleteDialogOpen(true)}
-                  disabled={isDeleting || isGenerating}
+                  disabled={isDeleting || isGenerating || !isViewingCurrent}
                   className="gap-2 border-destructive/20 text-destructive hover:bg-destructive/10 hover:border-destructive hover:text-destructive transition-all"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -297,14 +299,14 @@ function MatchRecordsContent() {
                 <Button
                   variant="secondary"
                   onClick={() => setIsGenDialogOpen(true)}
-                  disabled={isGenerating}
+                  disabled={isGenerating || !isViewingCurrent}
                   className="gap-2 border-primary/20"
                 >
                   <Sparkles className={cn("w-4 h-4 text-primary", isGenerating && "animate-spin")} />
                   {isGenerating ? "Generating..." : "Auto-Gen Fixtures"}
                 </Button>
 
-                <Button onClick={() => setIsAddDialogOpen(true)} className="gap-2 shadow-lg shadow-primary/20">
+                <Button onClick={() => setIsAddDialogOpen(true)} disabled={!isViewingCurrent} className="gap-2 shadow-lg shadow-primary/20">
                   <Plus className="w-4 h-4" /> Add Match
                 </Button>
 

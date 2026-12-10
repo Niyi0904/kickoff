@@ -2,6 +2,8 @@
 
 import { use, useEffect, useMemo, useRef, useState } from "react";
 import { useAppContext } from "@/app/context/AppDataContext";
+import { useSeason } from "@/app/context/SeasonContext";
+import { recordsInSameSeasonAs } from "@/lib/seasonScope";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import {
   MatchPageView,
@@ -57,20 +59,18 @@ export default function MatchDetailPage({ params }: { params: Promise<{ id: stri
 
 function MatchDetailContent({ id }: { id: string }) {
   const {
-    matches,
+    unscoped,
     teams,
     players,
-    goals,
-    assists,
-    yellowCards,
-    redCards,
     loading,
     role,
     teamId,
     user,
   } = useAppContext();
+  const { currentSeasonId } = useSeason();
   const { settings } = useLeagueSettings();
-  const match = matches.find((m) => m.id === id);
+  // Look up the match in the unscoped data so a link from another season opens.
+  const match = unscoped.matches.find((m) => m.id === id);
   const lineupsState = useMatchLineups(id);
   const saveLineup = useSaveLineupDraft();
   const submitLineup = useSubmitLineup();
@@ -176,13 +176,21 @@ function MatchDetailContent({ id }: { id: string }) {
     const playerNameById = new Map(players.map((p) => [p.id, p.name]));
     return buildTimeline({
       match,
-      goals: goals.filter((g) => g.matchId === match.id),
-      assists: assists.filter((a) => a.matchId === match.id),
-      yellows: yellowCards.filter((y) => y.matchId === match.id),
-      reds: redCards.filter((r) => r.matchId === match.id),
+      goals: unscoped.goals.filter((g) => g.matchId === match.id),
+      assists: unscoped.assists.filter((a) => a.matchId === match.id),
+      yellows: unscoped.yellowCards.filter((y) => y.matchId === match.id),
+      reds: unscoped.redCards.filter((r) => r.matchId === match.id),
       playerName: (playerId: string) => playerNameById.get(playerId),
     });
-  }, [match, goals, assists, yellowCards, redCards, players]);
+  }, [match, unscoped, players]);
+
+  const leagueMatches = useMemo(
+    () =>
+      match
+        ? recordsInSameSeasonAs(match, unscoped.matches, currentSeasonId)
+        : [],
+    [match, unscoped.matches, currentSeasonId],
+  );
 
   if (loading) {
     return <MatchPageLoading backHref="/matches" />;
@@ -493,7 +501,7 @@ function MatchDetailContent({ id }: { id: string }) {
         timelineEvents={timeline.events}
         unmatchedAssists={timeline.unmatchedAssists}
         frozenLineups={match.frozenLineups}
-        leagueMatches={matches}
+        leagueMatches={leagueMatches}
         lineupsSection={{
           lineups: { home: lineupsState.home, away: lineupsState.away },
           players,

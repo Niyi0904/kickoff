@@ -24,6 +24,7 @@
 
 import { ReactNode } from "react";
 import { AuthProvider, useAuthContext } from "./AuthContext";
+import { SeasonProvider } from "./SeasonContext";
 import { DataProvider, useDataContext } from "./DataContext";
 
 // Re-export for direct use in new components
@@ -38,9 +39,11 @@ export { useDataContext } from "./DataContext";
 export function AppDataProvider({ children }: { children: ReactNode }) {
   return (
     <AuthProvider>
-      <DataProvider>
-        {children}
-      </DataProvider>
+      <SeasonProvider>
+        <DataProvider>
+          {children}
+        </DataProvider>
+      </SeasonProvider>
     </AuthProvider>
   );
 }

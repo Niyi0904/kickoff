@@ -6,6 +6,8 @@ import { db } from "@/lib/firebase";
 
 export interface LeagueSettings {
   seasonName:     string;
+  /** Season document the league is currently running, set by the backfill. */
+  currentSeasonId?: string | null;
   inviteDeadline: string;
   leagueVenue:    string;
   matchDay:       string;
@@ -24,6 +26,7 @@ export interface LeagueSettings {
 
 export const DEFAULT_SETTINGS: LeagueSettings = {
   seasonName:     'Current Season',
+  currentSeasonId: null,
   inviteDeadline: '2099-12-31T23:59:59',
   leagueVenue:    '',
   matchDay:       'Tuesday',
@@ -51,6 +54,10 @@ async function fetchLeagueSettings(): Promise<LeagueSettings> {
 
   return {
     seasonName:     d.seasonName     ?? DEFAULT_SETTINGS.seasonName,
+    currentSeasonId:
+      typeof d.currentSeasonId === 'string' && d.currentSeasonId
+        ? d.currentSeasonId
+        : DEFAULT_SETTINGS.currentSeasonId,
     inviteDeadline,
     leagueVenue:    d.leagueVenue    ?? DEFAULT_SETTINGS.leagueVenue,
     matchDay:       d.matchDay       ?? DEFAULT_SETTINGS.matchDay,
@@ -88,6 +95,7 @@ export function useLeagueSettings() {
     deadlineMs,
     isDeadlinePassed,
     seasonName:    settings.seasonName,
+    currentSeasonId: settings.currentSeasonId ?? null,
     matchDay:      settings.matchDay,
     defaultTime:   settings.defaultTime,
     yellowsPerBan: settings.yellowsPerBan,

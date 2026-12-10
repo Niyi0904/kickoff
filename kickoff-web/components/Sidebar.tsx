@@ -23,10 +23,13 @@ import {
   ArrowRightLeft,
   ClipboardCheck,
   GitCompareArrows,
+  CalendarRange,
 } from "lucide-react";
 import { useMyLinkedPlayer } from '@/app/hooks/usePlayerLinking';
 import { useAppContext } from "@/app/context/AppDataContext";
 import { UserProfileDropdown } from "./UserProfileDropdown";
+import { SeasonSelector } from "./seasons/SeasonSelector";
+import { ArchivedSeasonBanner } from "./seasons/ArchivedSeasonBanner";
 import { usePendingLinkRequests } from '@/app/hooks/usePlayerLinking';
 import { usePendingLineups } from "@/app/hooks/useLineupApprovals";
 
@@ -47,6 +50,7 @@ const adminNavItems = [
   { path: "/admin/onboarding", label: "User Management", icon: Users },
   { path: "/admin/users", label: "All Users", icon: Users },
   { path: "/admin/settings", label: "Settings", icon: Settings },
+  { path: "/admin/seasons", label: "Seasons", icon: CalendarRange },
   { path: "/admin/suspensions",  label: "Suspensions", icon: ShieldAlert },
   { path: "/admin/transfers",    label: "Transfers",   icon: ArrowRightLeft },
   { path: "/admin/link-requests", label: "Profile Requests",  icon: UserCheck  },
@@ -74,6 +78,8 @@ export default function Sidebar({ children }: { children: React.ReactNode }) {
             <img src="/kickoff-logo-wordmark.png" alt="KICKOFF" className="h-[150px] w-[200px]" />
           </div>
         </Link>
+
+        <SeasonSelector />
 
         <nav className="flex flex-col gap-1 flex-1">
           {navItems.map((item) => {
@@ -199,6 +205,7 @@ export default function Sidebar({ children }: { children: React.ReactNode }) {
           className="lg:hidden fixed inset-0 z-30 bg-background/95 backdrop-blur-md pt-16 flex flex-col"
         >
           <div className="flex-1 overflow-y-auto p-4">
+            <SeasonSelector />
             <nav className="flex flex-col gap-1">
               {navItems.map((item) => {
                 const isActive = pathname === item.path;
@@ -283,7 +290,10 @@ export default function Sidebar({ children }: { children: React.ReactNode }) {
 
       {/* Main Content */}
       <main className="flex-1 lg:ml-64 pt-16 lg:pt-0 min-w-0 overflow-x-hidden">
-        <div className="p-6 lg:p-8 max-w-7xl mx-auto">{children}</div>
+        <div className="p-6 lg:p-8 max-w-7xl mx-auto">
+          <ArchivedSeasonBanner />
+          {children}
+        </div>
       </main>
     </div>
   );

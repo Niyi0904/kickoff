@@ -309,6 +309,66 @@ service cloud.firestore {
       allow delete: if isLeagueManager();
     }
 
+    // Seasons (flat collection, league-scoped documents)
+    match /seasons/{seasonId} {
+      allow read: if true;
+
+      allow create: if isLeagueManager()
+        && request.resource.data.get('leagueId', null) == getUserLeagueId()
+        && request.resource.data.keys().hasOnly([
+          'leagueId',
+          'name',
+          'status',
+          'startDate',
+          'endDate',
+          'createdAt',
+          'createdBy',
+          'closedAt',
+          'closedBy',
+          'summary'
+        ])
+        && request.resource.data.keys().hasAll([
+          'leagueId',
+          'name',
+          'status',
+          'startDate',
+          'endDate'
+        ])
+        && request.resource.data.get('leagueId', null) is string
+        && request.resource.data.get('name', null) is string
+        && request.resource.data.get('status', null) in ['active', 'closed']
+        && (request.resource.data.get('summary', null) == null
+          || request.resource.data.get('summary', null) is map);
+
+      allow update: if isLeagueManager()
+        && request.resource.data.get('leagueId', null) == getUserLeagueId()
+        && request.resource.data.get('leagueId', null) == resource.data.get('leagueId', null)
+        && request.resource.data.keys().hasOnly([
+          'leagueId',
+          'name',
+          'status',
+          'startDate',
+          'endDate',
+          'createdAt',
+          'createdBy',
+          'closedAt',
+          'closedBy',
+          'summary'
+        ])
+        && request.resource.data.get('name', null) == resource.data.get('name', null)
+        && request.resource.data.get('startDate', null) == resource.data.get('startDate', null)
+        && request.resource.data.get('endDate', null) == resource.data.get('endDate', null)
+        && request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null)
+        && request.resource.data.get('createdBy', null) == resource.data.get('createdBy', null)
+        && (request.resource.data.get('summary', null) == null
+          || request.resource.data.get('summary', null) is map)
+        && (request.resource.data.get('status', null) == resource.data.get('status', null)
+          || (resource.data.get('status', null) == 'active'
+            && request.resource.data.get('status', null) == 'closed'));
+
+      allow delete: if false;
+    }
+
     // League Settings
     match /settings/{docId} {
       allow read:  if true;

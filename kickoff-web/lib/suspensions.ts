@@ -290,6 +290,7 @@ export async function reconcileSuspensions(options: {
     return {
       id: d.id,
       leagueId: data.leagueId ?? leagueId,
+      seasonId: data.seasonId ?? null,
       matchDay: data.matchDay ?? 0,
       kickoffAt: toMillis(data.kickoffAt),
       status: data.status ?? 'upcoming',

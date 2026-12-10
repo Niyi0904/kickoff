@@ -14,6 +14,7 @@ import {
   requireUser,
 } from '@/lib/apiAuth';
 import { getAdminDb } from '@/lib/firebaseAdmin';
+import { withSeasonId } from '@/lib/seasons';
 import { getBlockingSuspensions } from '@/lib/suspensionServer';
 import { isLineupLocked, resolveKickoffAt } from '@/lib/kickoff';
 import {
@@ -29,6 +30,14 @@ export const runtime = 'nodejs';
 
 const MIN_LATE_EDIT_NOTE = 5;
 const ALLOWED_STATUS: LineupStatus[] = ['draft', 'pending', 'confirmed'];
+
+let missingSeasonWarningLogged = false;
+
+function warnMissingSeason(): void {
+  if (missingSeasonWarningLogged) return;
+  missingSeasonWarningLogged = true;
+  console.warn('seasonId unavailable: run the seasons backfill');
+}
 
 interface SaveBody {
   matchId: string;
@@ -106,6 +115,18 @@ export async function POST(req: Request) {
     const leagueId: string | null =
       (match.leagueId as string | undefined) ?? user.leagueId ?? null;
     if (!leagueId) throw new ApiError(400, 'Match is not linked to a league.');
+
+    const matchSeasonId =
+      typeof match.seasonId === 'string' && match.seasonId
+        ? match.seasonId
+        : null;
+    const settingsSeasonIdRaw = settingsSnap.data()?.currentSeasonId;
+    const settingsSeasonId =
+      typeof settingsSeasonIdRaw === 'string' && settingsSeasonIdRaw
+        ? settingsSeasonIdRaw
+        : null;
+    const seasonId = matchSeasonId ?? settingsSeasonId;
+    if (!seasonId && !existingSnap.exists) warnMissingSeason();
 
     const manager = isLeagueManagerRole(user.role);
     const ownTeamManager = user.role === 'team_manager' && user.teamId === body.teamId;
@@ -225,7 +246,7 @@ export async function POST(req: Request) {
         { id: body.matchId, leagueId },
         user.uid,
       );
-      payload = {
+      payload = withSeasonId({
         ...seeded,
         formation: body.formation,
         lineup: body.lineup,
@@ -233,7 +254,7 @@ export async function POST(req: Request) {
         createdAt: now,
         updatedAt: now,
         ...lateFields,
-      };
+      }, seasonId);
     }
 
     await lineupRef.set(payload, { merge: false });

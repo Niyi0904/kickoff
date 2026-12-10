@@ -22,6 +22,10 @@ import {
 } from "firebase/firestore";
 import type { DocumentSnapshot } from "firebase/firestore";
 import { useToast } from "@/app/hooks/use-toast";
+import { useLeagueSettings } from "@/app/hooks/use-leagueSettings";
+import { useSeason } from "@/app/context/SeasonContext";
+import { filterBySeason, seasonIdOf } from "@/lib/seasonScope";
+import { withSeasonId } from "@/lib/seasons";
 import { combineKickoff } from "@/lib/kickoff";
 import { getAuth } from "firebase/auth";
 import {
@@ -56,6 +60,38 @@ async function requestSuspensionReconcile(
   } catch (error) {
     console.warn("Suspension reconcile request failed:", error);
   }
+}
+
+let missingSeasonWarningLogged = false;
+
+/**
+ * Resolve the id to stamp on a new season-scoped document. Writes must still
+ * succeed when the seasons backfill has not run yet, so a missing id only logs
+ * one warning and returns null.
+ */
+function resolveSeasonId(
+  seasonId: string | null | undefined,
+): string | null {
+  if (typeof seasonId === "string" && seasonId.trim() !== "") return seasonId;
+  if (!missingSeasonWarningLogged) {
+    missingSeasonWarningLogged = true;
+    console.warn("seasonId unavailable: run the seasons backfill");
+  }
+  return null;
+}
+
+/**
+ * Second line of defence behind disabled admin buttons: destructive/bulk match
+ * operations are only allowed while the current season is being viewed.
+ */
+function assertViewingCurrentSeason(
+  isViewingCurrent: boolean,
+  action: string,
+): void {
+  if (isViewingCurrent) return;
+  throw new Error(
+    `Cannot ${action} while viewing an archived season. Select the current season first.`,
+  );
 }
 
 function stringArrayOrNull(value: unknown): string[] | null {
@@ -212,6 +248,7 @@ export interface Match {
   minutesPlayed: number;
   league: string;
   leagueId?: string;
+  seasonId?: string;
   /** Manual position of this match within its match day (drag-to-reorder). */
   order?: number;
   createdAt: Timestamp | null;
@@ -253,6 +290,7 @@ export interface PlayerEvent {
   /** Optional minute the event occurred. Null/absent for legacy events. */
   minute?: number | null;
   timestamp: Timestamp | null;
+  seasonId?: string;
 }
 
 export interface MatchAttendance {
@@ -263,6 +301,7 @@ export interface MatchAttendance {
   teamId: string;
   present: boolean;
   timestamp: Timestamp | null;
+  seasonId?: string;
 }
 
 // ─────────────────────────────────────────────
@@ -383,6 +422,8 @@ function timestampFromSchedule(
 export function useAppData() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { settings } = useLeagueSettings();
+  const { selectedSeasonId, currentSeasonId, isViewingCurrent } = useSeason();
 
   // ── Queries (each collection independent) ──────────────────────────────
   const { data: teams = [], isLoading: teamsLoading } =
@@ -391,26 +432,74 @@ export function useAppData() {
   const { data: players = [], isLoading: playersLoading } =
     useQuery({ queryKey: QUERY_KEYS.players, queryFn: fetchPlayers, staleTime: 1000 * 60 * 5 });
 
-  const { data: matches = [], isLoading: matchesLoading } =
+  const { data: rawMatches = [], isLoading: matchesLoading } =
     useQuery({ queryKey: QUERY_KEYS.matches, queryFn: fetchMatches, staleTime: 1000 * 60 * 2 });
 
-  const { data: goals = [] } =
+  const { data: rawGoals = [] } =
     useQuery({ queryKey: QUERY_KEYS.goals, queryFn: () => fetchEvents("goals"), staleTime: 1000 * 60 * 2 });
 
-  const { data: assists = [] } =
+  const { data: rawAssists = [] } =
     useQuery({ queryKey: QUERY_KEYS.assists, queryFn: () => fetchEvents("assists"), staleTime: 1000 * 60 * 2 });
 
-  const { data: yellowCards = [] } =
+  const { data: rawYellowCards = [] } =
     useQuery({ queryKey: QUERY_KEYS.yellowCards, queryFn: () => fetchEvents("yellow_cards"), staleTime: 1000 * 60 * 2 });
 
-  const { data: redCards = [] } =
+  const { data: rawRedCards = [] } =
     useQuery({ queryKey: QUERY_KEYS.redCards, queryFn: () => fetchEvents("red_cards"), staleTime: 1000 * 60 * 2 });
 
-  const { data: attendance = [] } =
+  const { data: rawAttendance = [] } =
     useQuery({ queryKey: QUERY_KEYS.attendance, queryFn: fetchAttendance, staleTime: 1000 * 60 * 2 });
 
   const { data: transfers = [] } =
     useQuery({ queryKey: QUERY_KEYS.transfers, queryFn: fetchTransfers, staleTime: 1000 * 60 * 2 });
+
+  // ── Season filtering (in memory, once for the whole app) ───────────────
+  // Teams, players, users, roles and suspensions are not season-scoped.
+  // Legacy records without a seasonId count as the current season.
+  const matches = useMemo(
+    () => filterBySeason(rawMatches, selectedSeasonId, currentSeasonId),
+    [rawMatches, selectedSeasonId, currentSeasonId],
+  );
+  const goals = useMemo(
+    () => filterBySeason(rawGoals, selectedSeasonId, currentSeasonId),
+    [rawGoals, selectedSeasonId, currentSeasonId],
+  );
+  const assists = useMemo(
+    () => filterBySeason(rawAssists, selectedSeasonId, currentSeasonId),
+    [rawAssists, selectedSeasonId, currentSeasonId],
+  );
+  const yellowCards = useMemo(
+    () => filterBySeason(rawYellowCards, selectedSeasonId, currentSeasonId),
+    [rawYellowCards, selectedSeasonId, currentSeasonId],
+  );
+  const redCards = useMemo(
+    () => filterBySeason(rawRedCards, selectedSeasonId, currentSeasonId),
+    [rawRedCards, selectedSeasonId, currentSeasonId],
+  );
+  const attendance = useMemo(
+    () => filterBySeason(rawAttendance, selectedSeasonId, currentSeasonId),
+    [rawAttendance, selectedSeasonId, currentSeasonId],
+  );
+
+  // For lookups by id and for readers that must see every season.
+  const unscoped = useMemo(
+    () => ({
+      matches: rawMatches,
+      goals: rawGoals,
+      assists: rawAssists,
+      yellowCards: rawYellowCards,
+      redCards: rawRedCards,
+      attendance: rawAttendance,
+    }),
+    [
+      rawMatches,
+      rawGoals,
+      rawAssists,
+      rawYellowCards,
+      rawRedCards,
+      rawAttendance,
+    ],
+  );
 
   const loading = teamsLoading || playersLoading || matchesLoading;
 
@@ -646,16 +735,18 @@ export function useAppData() {
 
   // ── Match mutations ────────────────────────────────────────────────────
   const addMatch = async (matchData: Partial<Match> & { status: 'upcoming' | 'played' }) => {
+    assertViewingCurrentSeason(isViewingCurrent, 'add a match');
     try {
       const matchesRef = collection(db, "matches");
 
       // Resolve leagueId from the current user's session context dynamically
       const userInfo = await getCurrentUserRole();
       const leagueId = userInfo?.leagueId ?? null;
+      const seasonId = resolveSeasonId(settings.currentSeasonId);
 
       // If matchDay is explicitly provided, skip the auto-calculation entirely
       if (matchData.matchDay) {
-        const docRef = await addDoc(matchesRef, {
+        const docRef = await addDoc(matchesRef, withSeasonId({
           ...matchData,
           ...(leagueId ? { leagueId } : {}),
           kickoffAt: matchData.kickoffAt ?? timestampFromSchedule(matchData.scheduledDate, matchData.time),
@@ -663,7 +754,7 @@ export function useAppData() {
           createdAt: serverTimestamp(),
           homePoints: calculatePoints(matchData).home,
           awayPoints: calculatePoints(matchData).away,
-        });
+        }, seasonId));
         invalidate("matches");
         toast({ title: "Success", description: `Match Day ${matchData.matchDay} added` });
         return { id: docRef.id, matchDay: matchData.matchDay, error: null };
@@ -694,7 +785,7 @@ export function useAppData() {
           : matchData.awayScore === matchData.homeScore ? 1 : 0
           : 0;
 
-        transaction.set(newRef, {
+        transaction.set(newRef, withSeasonId({
           ...matchData,
           ...(leagueId ? { leagueId } : {}),
           kickoffAt: matchData.kickoffAt ?? timestampFromSchedule(matchData.scheduledDate, matchData.time),
@@ -703,7 +794,7 @@ export function useAppData() {
           awayPoints,
           deletedAt:   null,
           createdAt:   serverTimestamp(),
-        });
+        }, seasonId));
       });
 
       invalidate("matches");
@@ -720,19 +811,22 @@ export function useAppData() {
     try {
       const dbUpdates: Record<string, unknown> = { ...updates };
       if (updates.homeScore !== undefined || updates.awayScore !== undefined) {
-        const current = matches.find((m) => m.id === matchId);
+        const current = rawMatches.find((m) => m.id === matchId);
         const h = updates.homeScore ?? current?.homeScore ?? 0;
         const a = updates.awayScore ?? current?.awayScore ?? 0;
         dbUpdates.homePoints = h > a ? 3 : h === a ? 1 : 0;
         dbUpdates.awayPoints = a > h ? 3 : a === h ? 1 : 0;
       }
       if (updates.scheduledDate !== undefined || updates.time !== undefined) {
-        const current = matches.find((m) => m.id === matchId);
+        const current = rawMatches.find((m) => m.id === matchId);
         const scheduledDate = updates.scheduledDate ?? current?.scheduledDate;
         const time = updates.time ?? current?.time;
         dbUpdates.kickoffAt =
           updates.kickoffAt ?? timestampFromSchedule(scheduledDate, time);
       }
+
+      // Editing a match must never change its season.
+      delete dbUpdates.seasonId;
 
       let prefetchedPlayers: Map<string, FrozenLineupPlayer> | null = null;
       if (updates.status === "played") {
@@ -846,7 +940,7 @@ export function useAppData() {
         updates.kickoffAt !== undefined
       ) {
         const currentLeagueId =
-          updates.leagueId ?? matches.find((m) => m.id === matchId)?.leagueId;
+          updates.leagueId ?? rawMatches.find((m) => m.id === matchId)?.leagueId;
         void requestSuspensionReconcile(currentLeagueId);
       }
       toast({ title: "Success", description: "Match updated successfully" });
@@ -875,7 +969,7 @@ export function useAppData() {
       await batch.commit();
       invalidate("matches", "goals", "assists", "yellowCards", "redCards", "attendance");
       void requestSuspensionReconcile(
-        matches.find((m) => m.id === matchId)?.leagueId,
+        rawMatches.find((m) => m.id === matchId)?.leagueId,
       );
       toast({ title: "Success", description: "Match deleted" });
       return { error: null };
@@ -887,19 +981,21 @@ export function useAppData() {
 
   // ── Batch fixture generation (replaces sequential loop in matches/page.tsx) ──
   const addMatchesBatch = async (fixtures: (Partial<Match> & { status: 'upcoming' | 'played' })[]) => {
+    assertViewingCurrentSeason(isViewingCurrent, 'generate fixtures');
     try {
       const userInfo = await getCurrentUserRole();
       const leagueId = userInfo?.leagueId ?? null;
+      const seasonId = resolveSeasonId(settings.currentSeasonId);
       const batch = writeBatch(db);
       fixtures.forEach((fixture) => {
         const ref = doc(collection(db, "matches"));
-        batch.set(ref, {
+        batch.set(ref, withSeasonId({
           ...fixture,
           ...(leagueId && !fixture.leagueId ? { leagueId } : {}),
           kickoffAt: fixture.kickoffAt ?? timestampFromSchedule(fixture.scheduledDate, fixture.time),
           deletedAt: null,
           createdAt: serverTimestamp(),
-        });
+        }, seasonId));
       });
       await batch.commit();
       invalidate("matches");
@@ -913,10 +1009,12 @@ export function useAppData() {
 
   // ── Delete all matches in a batch ─────────────────────────────────────
   const deleteAllMatches = async () => {
+    assertViewingCurrentSeason(isViewingCurrent, 'clear all matches');
     try {
       const eventCollections = ["goals", "assists", "yellow_cards", "red_cards", "match_attendance"];
 
-      // Fetch only non-deleted matches + event docs to soft-delete
+      // Fetch only non-deleted matches + event docs, then keep only the current
+      // season. Legacy records without a seasonId count as current.
       const [matchSnap, ...eventSnaps] = await Promise.all([
         getDocs(query(collection(db, "matches"), where("deletedAt", "==", null))),
         ...eventCollections.map((col) =>
@@ -924,10 +1022,24 @@ export function useAppData() {
         ),
       ]);
 
+      const matchesInScope =
+        currentSeasonId === null
+          ? matchSnap.docs
+          : matchSnap.docs.filter(
+              (d) => seasonIdOf(d.data(), currentSeasonId) === currentSeasonId,
+            );
+      const matchIdsInScope = new Set(matchesInScope.map((d) => d.id));
+
+      // Scope events by the matches being cleared, never by their own season
+      // field, so an archived match's events can never be touched.
+      const eventsInScope = eventSnaps.flatMap((snap) =>
+        snap.docs.filter((d) => matchIdsInScope.has(d.data().matchId)),
+      );
+
       // Firestore batch limit is 500 — chunk if needed
       const allRefs = [
-        ...matchSnap.docs.map((d) => d.ref),
-        ...eventSnaps.flatMap((snap) => snap.docs.map((d) => d.ref)),
+        ...matchesInScope.map((d) => d.ref),
+        ...eventsInScope.map((d) => d.ref),
       ];
 
       const BATCH_LIMIT = 490;
@@ -995,9 +1107,20 @@ export function useAppData() {
         ? (matchSnap.data().leagueId as string | undefined)
         : undefined;
       const leagueId = matchLeagueId ?? userInfo?.leagueId ?? null;
+      // Rewritten events belong to the match's season; only fall back to the
+      // league's current season when the match itself has none.
+      const matchSeasonId = matchSnap.exists()
+        ? (matchSnap.data().seasonId as string | undefined)
+        : undefined;
+      const seasonId = resolveSeasonId(
+        matchSeasonId ?? settings.currentSeasonId,
+      );
       const batch = writeBatch(db);
       const ts = serverTimestamp();
-      const eventBase = { deletedAt: null, ...(leagueId ? { leagueId } : {}) };
+      const eventBase = withSeasonId(
+        { deletedAt: null, ...(leagueId ? { leagueId } : {}) },
+        seasonId,
+      );
 
       stats.goals.forEach((g) =>   batch.set(doc(collection(db, "goals")),        { ...g, minute: g.minute ?? null, matchId, matchDay, team_id_at_match: g.teamId, timestamp: ts, ...eventBase }));
       stats.assists.forEach((a) =>  batch.set(doc(collection(db, "assists")),      { ...a, minute: a.minute ?? null, matchId, matchDay, team_id_at_match: a.teamId, timestamp: ts, ...eventBase }));
@@ -1034,7 +1157,7 @@ export function useAppData() {
       await batch.commit();
       invalidate("goals", "assists", "yellowCards", "redCards", "attendance");
       void requestSuspensionReconcile(
-        matches.find((m) => m.id === matchId)?.leagueId,
+        rawMatches.find((m) => m.id === matchId)?.leagueId,
         affectedPlayerIds,
       );
       toast({ title: "Success", description: "Match events cleared" });
@@ -1298,6 +1421,8 @@ export function useAppData() {
     teams, players, matches, loading,
     goals, assists, yellowCards, redCards, attendance,
     transfers,
+    // Unfiltered collections for id lookups and every-season readers
+    unscoped,
     // Pre-computed (use these directly in components where possible)
     standings, topScorers,
     // Team

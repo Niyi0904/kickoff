@@ -1,7 +1,7 @@
 'use client';
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { collection, doc, getDoc, getDocs, orderBy, query } from "firebase/firestore";
 import { motion } from "framer-motion";
@@ -36,6 +36,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/app/hooks/useAuth";
+import { usePublicSeason } from "@/app/hooks/usePublicSeasons";
+import { filterBySeason } from "@/lib/seasonScope";
+import { PublicSeasonSelector } from "@/components/public/PublicSeasonSelector";
 import { db } from "@/lib/firebase";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -74,6 +77,7 @@ type Match = {
   league?: string;
   venue?: string;
   minutesPlayed?: number;
+  seasonId?: string;
 };
 
 type EventRecord = {
@@ -82,6 +86,7 @@ type EventRecord = {
   teamId: string;
   matchId?: string;
   timestamp?: { seconds?: number };
+  seasonId?: string;
 };
 
 type StandingRow = {
@@ -102,6 +107,7 @@ type StandingRow = {
 
 type LeagueSettings = {
   seasonName: string;
+  currentSeasonId?: string | null;
   leagueVenue: string;
   pointsWin: number;
   pointsDraw: number;
@@ -285,6 +291,14 @@ function countByPlayer(records: EventRecord[]) {
 }
 
 export function PublicLeagueExperience() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-[#07130f]" />}>
+      <PublicLeagueContent />
+    </Suspense>
+  );
+}
+
+function PublicLeagueContent() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const { user, loading: authLoading } = useAuth();
@@ -297,12 +311,45 @@ export function PublicLeagueExperience() {
 
   const teams = data?.teams ?? EMPTY_TEAMS;
   const players = data?.players ?? EMPTY_PLAYERS;
-  const matches = data?.matches ?? EMPTY_MATCHES;
-  const goals = data?.goals ?? EMPTY_EVENTS;
-  const assists = data?.assists ?? EMPTY_EVENTS;
-  const yellowCards = data?.yellowCards ?? EMPTY_EVENTS;
-  const redCards = data?.redCards ?? EMPTY_EVENTS;
+  const rawMatches = data?.matches ?? EMPTY_MATCHES;
+  const rawGoals = data?.goals ?? EMPTY_EVENTS;
+  const rawAssists = data?.assists ?? EMPTY_EVENTS;
+  const rawYellowCards = data?.yellowCards ?? EMPTY_EVENTS;
+  const rawRedCards = data?.redCards ?? EMPTY_EVENTS;
   const settings = data?.settings ?? DEFAULT_SETTINGS;
+
+  const { selectedSeasonId, currentSeasonId, selectedSeason } =
+    usePublicSeason();
+
+  // Season filtering happens in memory: legacy records without a seasonId
+  // belong to the current season and are never hidden.
+  const matches = useMemo(
+    () => filterBySeason(rawMatches, selectedSeasonId, currentSeasonId),
+    [rawMatches, selectedSeasonId, currentSeasonId],
+  );
+  const goals = useMemo(
+    () => filterBySeason(rawGoals, selectedSeasonId, currentSeasonId),
+    [rawGoals, selectedSeasonId, currentSeasonId],
+  );
+  const assists = useMemo(
+    () => filterBySeason(rawAssists, selectedSeasonId, currentSeasonId),
+    [rawAssists, selectedSeasonId, currentSeasonId],
+  );
+  const yellowCards = useMemo(
+    () => filterBySeason(rawYellowCards, selectedSeasonId, currentSeasonId),
+    [rawYellowCards, selectedSeasonId, currentSeasonId],
+  );
+  const redCards = useMemo(
+    () => filterBySeason(rawRedCards, selectedSeasonId, currentSeasonId),
+    [rawRedCards, selectedSeasonId, currentSeasonId],
+  );
+  const displaySettings = useMemo(
+    () =>
+      selectedSeason
+        ? { ...settings, seasonName: selectedSeason.name }
+        : settings,
+    [settings, selectedSeason],
+  );
 
   const teamsById = useMemo(() => new Map(teams.map((team) => [team.id, team])), [teams]);
   const playersById = useMemo(() => new Map(players.map((player) => [player.id, player])), [players]);
@@ -483,7 +530,7 @@ export function PublicLeagueExperience() {
           >
             <div className="mb-5 inline-flex items-center gap-2 rounded-md border border-white/20 bg-white/10 px-3 py-2 text-sm font-semibold text-emerald-100 backdrop-blur">
               <Sparkles className="h-4 w-4 text-[#f5c84b]" />
-              {settings.seasonName}
+              {displaySettings.seasonName}
             </div>
 
             <h1 className="max-w-4xl text-5xl font-black leading-[0.95] text-white sm:text-6xl lg:text-7xl">
@@ -527,7 +574,7 @@ export function PublicLeagueExperience() {
       <StatusStrip
         isLoading={isLoading}
         isError={isError}
-        settings={settings}
+        settings={displaySettings}
         nextMatch={upcomingMatches[0]}
         teamsById={teamsById}
       />
@@ -540,7 +587,7 @@ export function PublicLeagueExperience() {
             text="Every public section is powered by live league data so visitors can understand the competition before signing in."
           />
           <div className="grid gap-4 lg:grid-cols-[1.2fr_0.8fr] min-w-0">
-            <LeagueCard settings={settings} teams={teams} players={players} matches={matches} goals={goals} />
+            <LeagueCard settings={displaySettings} teams={teams} players={players} matches={matches} goals={goals} />
             <ActivityPanel
               activityFeed={activityFeed}
               teamsById={teamsById}
@@ -721,6 +768,7 @@ function PublicHeader({
         </nav>
 
         <div className="hidden items-center gap-3 lg:flex">
+          <PublicSeasonSelector className="w-[190px]" />
           <Button asChild className="h-10 rounded-md bg-[#f5c84b] px-4 font-bold text-[#102018] hover:bg-[#ffd869]">
             <Link href={profileHref}>
               {authLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <LayoutDashboard className="mr-2 h-4 w-4" />}
@@ -741,6 +789,7 @@ function PublicHeader({
 
       {mobileOpen && (
         <div className="border-t border-white/10 bg-[#07130f] px-4 py-4 lg:hidden">
+          <PublicSeasonSelector className="mb-3" />
           <nav className="grid gap-1">
             {navItems.map((item) => (
               <a

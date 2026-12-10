@@ -35,6 +35,11 @@ export type MatchStatus = "upcoming" | "live" | "played";
 export interface MatchEvent {
   id: string;
   leagueId?: string | null;
+  /**
+   * Season the match belongs to. Yellow accumulation is counted per season;
+   * legacy matches without a season share the empty-string bucket.
+   */
+  seasonId?: string | null;
   matchDay: number;
   /** Epoch milliseconds; null for legacy matches without kickoffAt. */
   kickoffAt: number | null;
@@ -144,6 +149,11 @@ function resolvePolicy(policy?: Partial<SuspensionPolicy>): SuspensionPolicy {
 }
 
 function compareMatches(a: MatchEvent, b: MatchEvent): number {
+  // Kickoff is the only signal that orders matches across seasons (match days
+  // restart at 1 each season). Fall back to match day for legacy rows.
+  if (a.kickoffAt != null && b.kickoffAt != null && a.kickoffAt !== b.kickoffAt) {
+    return a.kickoffAt - b.kickoffAt;
+  }
   if (a.matchDay !== b.matchDay) return a.matchDay - b.matchDay;
   const ak = a.kickoffAt ?? Number.POSITIVE_INFINITY;
   const bk = b.kickoffAt ?? Number.POSITIVE_INFINITY;
@@ -261,7 +271,9 @@ export function deriveBans(input: DeriveInput): DerivedBan[] {
   }
 
   // ── Yellow accumulation: every Nth yellow triggers a ban ───────────────
-  let yellowCount = 0;
+  // Accumulation resets between seasons (bans themselves still carry over),
+  // so count per season bucket rather than one running league-wide total.
+  const yellowCountBySeason = new Map<string, number>();
   for (const match of leagueMatches) {
     const matchReds = redsByMatch.get(match.id) ?? [];
     const excludeYellows =
@@ -271,6 +283,9 @@ export function deriveBans(input: DeriveInput): DerivedBan[] {
         matchReds.some((r) => r.reason == null));
 
     if (excludeYellows) continue;
+
+    const seasonKey = match.seasonId ?? "";
+    let yellowCount = yellowCountBySeason.get(seasonKey) ?? 0;
 
     for (const card of yellows) {
       if (card.matchId !== match.id) continue;
@@ -284,6 +299,8 @@ export function deriveBans(input: DeriveInput): DerivedBan[] {
         );
       }
     }
+
+    yellowCountBySeason.set(seasonKey, yellowCount);
   }
 
   return bans;

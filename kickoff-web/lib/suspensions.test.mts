@@ -398,3 +398,47 @@ test("existingSuspensionKey keeps suffixed deterministic bans distinct", () => {
     base,
   );
 });
+
+test("yellow accumulation resets per season while bans carry over", () => {
+  const matches = [
+    match("a1", 1, { seasonId: "s1", kickoffAt: Date.UTC(2026, 0, 1) }),
+    match("a2", 2, { seasonId: "s1", kickoffAt: Date.UTC(2026, 0, 2) }),
+    match("b1", 1, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 1) }),
+    match("b2", 2, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 2) }),
+    match("b3", 3, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 3) }),
+  ];
+  const yellows = matches.map((m) => yellow(`y-${m.id}`, "p1", m.id));
+
+  const bans = deriveBans(input(matches, yellows));
+  assert.deepEqual(bans.map((b) => b.triggerMatchId), ["b3"]);
+});
+
+test("three yellows in each season produce one ban per season", () => {
+  const matches = [
+    match("a1", 1, { seasonId: "s1", kickoffAt: Date.UTC(2026, 0, 1) }),
+    match("a2", 2, { seasonId: "s1", kickoffAt: Date.UTC(2026, 0, 2) }),
+    match("a3", 3, { seasonId: "s1", kickoffAt: Date.UTC(2026, 0, 3) }),
+    match("b1", 1, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 1) }),
+    match("b2", 2, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 2) }),
+    match("b3", 3, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 3) }),
+  ];
+  const yellows = matches.map((m) => yellow(`y-${m.id}`, "p1", m.id));
+
+  const bans = deriveBans(input(matches, yellows));
+  assert.deepEqual(bans.map((b) => b.triggerMatchId), ["a3", "b3"]);
+});
+
+test("a ban from the last match of one season can be served in the next season", () => {
+  const matches = [
+    match("s1m3", 3, { seasonId: "s1", kickoffAt: Date.UTC(2026, 0, 10) }),
+    match("s2m1", 1, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 10) }),
+    match("s2m2", 2, { seasonId: "s2", kickoffAt: Date.UTC(2026, 7, 11) }),
+  ];
+  const bans = buildSuspensions(
+    input(matches, [], [red("r1", "p1", "s1m3")]),
+  );
+
+  assert.equal(bans.length, 1);
+  assert.deepEqual(bans[0].servedMatchIds, ["s2m1"]);
+  assert.equal(bans[0].status, "served");
+});

@@ -567,6 +567,221 @@ describe('settings: public read, league-manager write', () => {
   });
 });
 
+describe('seasons: public read, league-scoped league-manager write', () => {
+  const SEASON = {
+    leagueId: 'league-1',
+    name: '2026/27',
+    status: 'active',
+    startDate: '2026-01-01',
+    endDate: null,
+    createdAt: Timestamp.now(),
+    createdBy: 'league-manager-1',
+    closedAt: null,
+    closedBy: null,
+  };
+
+  beforeEach(async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'user_roles/league-manager-1'), {
+        role: 'league_manager',
+        leagueId: 'league-1',
+      });
+      await setDoc(doc(db, 'user_roles/league-manager-2'), {
+        role: 'league_manager',
+        leagueId: 'league-2',
+      });
+    });
+  });
+
+  it('allows anonymous and authenticated reads', async () => {
+    await seed('seasons/s1', SEASON);
+    await assertSucceeds(getDoc(doc(asAnon(), 'seasons/s1')));
+    await assertSucceeds(getDoc(doc(as('player'), 'seasons/s1')));
+  });
+
+  it('denies anonymous, player and team manager create', async () => {
+    await assertFails(setDoc(doc(asAnon(), 'seasons/s1'), SEASON));
+    await assertFails(setDoc(doc(as('player'), 'seasons/s1'), SEASON));
+    await assertFails(setDoc(doc(as('team-manager'), 'seasons/s1'), SEASON));
+  });
+
+  it('allows a league manager to create a season in their own league', async () => {
+    await assertSucceeds(
+      setDoc(doc(as('league-manager-1'), 'seasons/s1'), SEASON),
+    );
+  });
+
+  it('denies a league manager creating a season for another league', async () => {
+    await assertFails(
+      setDoc(doc(as('league-manager-2'), 'seasons/s1'), SEASON),
+    );
+  });
+
+  it('denies invalid status and unknown fields', async () => {
+    await assertFails(
+      setDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        ...SEASON,
+        status: 'paused',
+      }),
+    );
+    await assertFails(
+      setDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        ...SEASON,
+        extraField: true,
+      }),
+    );
+  });
+
+  it('allows closing a season in the same league', async () => {
+    await seed('seasons/s1', SEASON);
+    await assertSucceeds(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        status: 'closed',
+        closedAt: Timestamp.now(),
+        closedBy: 'league-manager-1',
+      }),
+    );
+  });
+
+  it('allows a league manager to freeze a summary while closing', async () => {
+    await seed('seasons/s1', SEASON);
+    await assertSucceeds(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        status: 'closed',
+        closedAt: Timestamp.now(),
+        closedBy: 'league-manager-1',
+        summary: {
+          matches: 10,
+          playedMatches: 9,
+          goals: 24,
+          champion: {
+            teamId: 'team-a',
+            teamName: 'Team A',
+            points: 21,
+            played: 9,
+            goalDifference: 8,
+          },
+        },
+      }),
+    );
+  });
+
+  it('denies a non-map summary', async () => {
+    await seed('seasons/s1', SEASON);
+    await assertFails(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        summary: 'not-a-summary',
+      }),
+    );
+  });
+
+  it('denies reopening a closed season', async () => {
+    await seed('seasons/s1', { ...SEASON, status: 'closed' });
+    await assertFails(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        status: 'active',
+      }),
+    );
+  });
+
+  it('denies changing name, startDate, createdAt or createdBy', async () => {
+    await seed('seasons/s1', SEASON);
+    await assertFails(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), { name: 'Renamed' }),
+    );
+    await assertFails(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        startDate: '2025-01-01',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        createdAt: Timestamp.now(),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(as('league-manager-1'), 'seasons/s1'), {
+        createdBy: 'someone-else',
+      }),
+    );
+  });
+
+  it('denies updates from another league, and denies delete to everyone', async () => {
+    await seed('seasons/s1', SEASON);
+    await assertFails(
+      updateDoc(doc(as('league-manager-2'), 'seasons/s1'), {
+        status: 'closed',
+      }),
+    );
+    await assertFails(deleteDoc(doc(as('league-manager-1'), 'seasons/s1')));
+    await assertFails(deleteDoc(doc(as('admin'), 'seasons/s1')));
+  });
+
+  it('accepts seasonId on season-scoped collection writes', async () => {
+    await assertSucceeds(
+      setDoc(doc(as('league-manager'), 'red_cards/r1'), {
+        playerId: 'p1',
+        matchId: 'm1',
+        seasonId: 's1',
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(as('league-manager'), 'matches/m1'), {
+        leagueId: 'league-1',
+        seasonId: 's1',
+        status: 'upcoming',
+      }),
+    );
+  });
+
+  it('accepts seasonId on a team-manager lineup write', async () => {
+    await seed('teams/team-a', {
+      name: 'Team A',
+      formation: '4-3-3',
+      lineup: ['p1', 'p2'],
+      leagueId: 'league-1',
+    });
+    await seed('teams/team-b', {
+      name: 'Team B',
+      formation: '4-3-3',
+      lineup: ['p3', 'p4'],
+      leagueId: 'league-1',
+    });
+    await seed('matches/m1', {
+      status: 'upcoming',
+      leagueId: 'league-1',
+      homeTeamId: 'team-a',
+      awayTeamId: 'team-b',
+      kickoffAt: Timestamp.fromDate(
+        new Date(Date.now() + 48 * 60 * 60 * 1000),
+      ),
+      deletedAt: null,
+    });
+    await assertSucceeds(
+      setDoc(doc(as('team-manager'), 'match_lineups/m1_team-a'), {
+        matchId: 'm1',
+        teamId: 'team-a',
+        leagueId: 'league-1',
+        formation: '4-3-3',
+        lineup: ['p1', 'p2'],
+        status: 'draft',
+        baseFormation: '4-3-3',
+        baseLineup: ['p1', 'p2'],
+        createdBy: 'team-manager',
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+        confirmedBy: null,
+        confirmedAt: null,
+        approvedBy: null,
+        approvedAt: null,
+        rejectedReason: null,
+        seasonId: 's1',
+      }),
+    );
+  });
+});
+
 describe('transfers: authenticated read, league-manager write', () => {
   const TRANSFER = {
     playerId: 'p1',
