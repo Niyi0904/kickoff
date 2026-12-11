@@ -1,6 +1,7 @@
 // app/api/ai/standings/route.ts
 import { NextRequest, NextResponse } from 'next/server';
 import { checkApiKey, getStandings } from '@/lib/ai-access';
+import { errorResponse, readSeason, readVenue, requireParam } from '../route-helpers';
 
 export const runtime = 'nodejs';
 
@@ -8,21 +9,13 @@ export async function GET(request: NextRequest) {
   try {
     checkApiKey(request.headers.get('Authorization'));
 
-    const leagueId = request.nextUrl.searchParams.get('leagueId');
-    if (!leagueId) {
-      return NextResponse.json({ error: 'leagueId query parameter is required.' }, { status: 400 });
-    }
+    const params = request.nextUrl.searchParams;
+    const leagueId = requireParam(params, 'leagueId');
+    const season = readSeason(params);
 
-    const data = await getStandings(leagueId);
+    const data = await getStandings(leagueId, season, readVenue(params));
     return NextResponse.json(data, { status: 200 });
-  } catch (err: any) {
-    const message = err?.message ?? 'Internal server error.';
-    if (message.includes('not found')) {
-      return NextResponse.json({ error: message }, { status: 404 });
-    }
-    if (message.includes('API key') || message.includes('Authorization')) {
-      return NextResponse.json({ error: message }, { status: 401 });
-    }
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch (err) {
+    return errorResponse(err);
   }
 }

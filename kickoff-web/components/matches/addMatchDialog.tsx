@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { useEvaluateSuspensions } from '@/app/hooks/useSuspensions';
+import { buildSideEvents } from "@/lib/eventTeam";
 
 
 interface AddMatchDialogProps {
@@ -80,11 +81,24 @@ export function AddMatchDialog({ open, onOpenChange }: AddMatchDialogProps) {
       const matchResult = await addMatch(submissionData);
       
       if (matchResult?.id && matchResult.matchDay && matchForm.status === 'played') {
+        const matchTeams = {
+          homeTeamId: matchForm.homeTeamId,
+          awayTeamId: matchForm.awayTeamId,
+        };
+        // The team is the match side the slot was entered on, not the player's
+        // current team. Home slots come first, then away slots.
+        const buildEvents = (ids: string[], homeCount: number, awayCount: number) =>
+          buildSideEvents({
+            match: matchTeams,
+            homeIds: ids.slice(0, homeCount),
+            awayIds: ids.slice(homeCount, homeCount + awayCount),
+          }).map(({ playerId, teamId }) => ({ playerId, teamId }));
+
         const statsToRecord = {
-          goals: playerStats.goals.filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
-          assists: playerStats.assists.filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
-          yellows: playerStats.yellows.filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
-          reds: playerStats.reds.filter(id => !!id).map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "" })),
+          goals:   buildEvents(playerStats.goals,   matchForm.homeScore,   matchForm.awayScore),
+          assists: buildEvents(playerStats.assists, matchForm.homeAssists, matchForm.awayAssists),
+          yellows: buildEvents(playerStats.yellows, matchForm.homeYellows, matchForm.awayYellows),
+          reds:    buildEvents(playerStats.reds,    matchForm.homeReds,    matchForm.awayReds),
         };
         await recordMatchStats(matchResult.id, matchResult.matchDay, statsToRecord);
         

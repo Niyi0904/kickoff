@@ -19,6 +19,7 @@ import { Check, ChevronsUpDown } from "lucide-react";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { useEvaluateSuspensions } from '@/app/hooks/useSuspensions';
 import { Checkbox } from "@/components/ui/checkbox";
+import { buildSideEvents, rosterForMatchSide, teamIdForSide, type EventSide } from "@/lib/eventTeam";
 
 
 interface EditMatchDialogProps {
@@ -123,8 +124,49 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
 
   const homeTeam = useMemo(() => teams.find(t => t.id === matchForm.homeTeamId), [matchForm.homeTeamId, teams]);
   const awayTeam = useMemo(() => teams.find(t => t.id === matchForm.awayTeamId), [matchForm.awayTeamId, teams]);
-  const homePlayers = useMemo(() => players.filter(p => p.teamId === matchForm.homeTeamId), [matchForm.homeTeamId, players]);
-  const awayPlayers = useMemo(() => players.filter(p => p.teamId === matchForm.awayTeamId), [matchForm.awayTeamId, players]);
+
+  // Events already loaded for this match. The team side is resolved from the
+  // time-locked snapshot when present, matching the rest of the app.
+  const matchEventSources = useMemo(() => {
+    const sources: { matchId: string; playerId: string; teamId?: string; team_id_at_match?: string }[] = [
+      ...goals,
+      ...assists,
+      ...yellowCards,
+      ...redCards,
+      ...attendance,
+    ];
+    return sources.filter((event) => event.matchId === match.id);
+  }, [goals, assists, yellowCards, redCards, attendance, match.id]);
+
+  const homePlayers = useMemo(() => {
+    const homeTeamId = matchForm.homeTeamId;
+    const awayTeamId = matchForm.awayTeamId;
+    const existingEventPlayerIds = matchEventSources
+      .filter((event) => (event.team_id_at_match ?? event.teamId) === homeTeamId)
+      .map((event) => event.playerId);
+    return rosterForMatchSide({
+      side: 'home',
+      match: { homeTeamId, awayTeamId },
+      currentRoster: players.filter((p) => p.teamId === homeTeamId),
+      existingEventPlayerIds,
+      players,
+    });
+  }, [matchForm.homeTeamId, matchForm.awayTeamId, players, matchEventSources]);
+
+  const awayPlayers = useMemo(() => {
+    const homeTeamId = matchForm.homeTeamId;
+    const awayTeamId = matchForm.awayTeamId;
+    const existingEventPlayerIds = matchEventSources
+      .filter((event) => (event.team_id_at_match ?? event.teamId) === awayTeamId)
+      .map((event) => event.playerId);
+    return rosterForMatchSide({
+      side: 'away',
+      match: { homeTeamId, awayTeamId },
+      currentRoster: players.filter((p) => p.teamId === awayTeamId),
+      existingEventPlayerIds,
+      players,
+    });
+  }, [matchForm.homeTeamId, matchForm.awayTeamId, players, matchEventSources]);
 
   const updatePlayerList = (type: 'goals' | 'assists' | 'yellows' | 'reds', index: number, value: string) => {
     setPlayerStats(prev => {
@@ -205,25 +247,61 @@ export function EditMatchDialog({ match, open, onOpenChange }: EditMatchDialogPr
       await deleteMatchEvents(match.id);
       
       if (matchForm.status === 'played') {
-        // Zip each player with its OWN minute (and team) BEFORE filtering, so a
-        // blank slot never shifts a minute onto the wrong player. Each event is
-        // a { playerId, teamId, minute } pair; minute is null when left blank.
-        const buildEvents = (ids: string[], minutes: string[], limit: number) =>
-          ids
-            .slice(0, limit)
-            .map((pid, i) => ({
-              playerId: pid,
-              teamId: players.find(p => p.id === pid)?.teamId || "",
-              minute: toMinuteNumber(minutes[i]),
-            }))
-            .filter(e => !!e.playerId);
+        const matchTeams = {
+          homeTeamId: matchForm.homeTeamId,
+          awayTeamId: matchForm.awayTeamId,
+        };
+
+        // Zip each player with its OWN minute BEFORE filtering, so a blank slot
+        // never shifts a minute onto the wrong player. The team is the side the
+        // slot belongs to, never the player's current team.
+        const buildEvents = (
+          ids: string[],
+          minutes: string[],
+          homeCount: number,
+          awayCount: number,
+        ) => {
+          const limit = homeCount + awayCount;
+          const homeIds = ids.slice(0, homeCount);
+          const awayIds = ids.slice(homeCount, limit);
+          const sideEvents = buildSideEvents({ match: matchTeams, homeIds, awayIds });
+          const homeMinutes = minutes
+            .slice(0, homeCount)
+            .filter((_, i) => (homeIds[i] ?? '').trim() !== '');
+          const awayMinutes = minutes
+            .slice(homeCount, limit)
+            .filter((_, i) => (awayIds[i] ?? '').trim() !== '');
+          const allMinutes = [...homeMinutes, ...awayMinutes];
+          return sideEvents.map((event, i) => ({
+            playerId: event.playerId,
+            teamId: event.teamId,
+            minute: toMinuteNumber(allMinutes[i]),
+          }));
+        };
+
+        const sideForAttendancePlayer = (playerId: string): EventSide => {
+          const existing = attendance.find(
+            (a: MatchAttendance) => a.matchId === match.id && a.playerId === playerId,
+          );
+          if (existing?.teamId === matchForm.homeTeamId) return 'home';
+          if (existing?.teamId === matchForm.awayTeamId) return 'away';
+          const inHome = homePlayers.some((p) => p.id === playerId);
+          const inAway = awayPlayers.some((p) => p.id === playerId);
+          if (inHome && !inAway) return 'home';
+          if (inAway && !inHome) return 'away';
+          return 'home';
+        };
 
         const statsToRecord = {
-          goals:   buildEvents(playerStats.goals,   playerMinutes.goals,   matchForm.homeScore + matchForm.awayScore),
-          assists: buildEvents(playerStats.assists, playerMinutes.assists, matchForm.homeAssists + matchForm.awayAssists),
-          yellows: buildEvents(playerStats.yellows, playerMinutes.yellows, matchForm.homeYellows + matchForm.awayYellows),
-          reds:    buildEvents(playerStats.reds,    playerMinutes.reds,    matchForm.homeReds + matchForm.awayReds),
-          attendance: presentPlayerIds.map(pid => ({ playerId: pid, teamId: players.find(p => p.id === pid)?.teamId || "", present: true })),
+          goals:   buildEvents(playerStats.goals,   playerMinutes.goals,   matchForm.homeScore,   matchForm.awayScore),
+          assists: buildEvents(playerStats.assists, playerMinutes.assists, matchForm.homeAssists, matchForm.awayAssists),
+          yellows: buildEvents(playerStats.yellows, playerMinutes.yellows, matchForm.homeYellows, matchForm.awayYellows),
+          reds:    buildEvents(playerStats.reds,    playerMinutes.reds,    matchForm.homeReds,    matchForm.awayReds),
+          attendance: presentPlayerIds.map(pid => ({
+            playerId: pid,
+            teamId: teamIdForSide(matchTeams, sideForAttendancePlayer(pid)),
+            present: true,
+          })),
         };
         await recordMatchStats(match.id, matchForm.matchDay, statsToRecord);
 
